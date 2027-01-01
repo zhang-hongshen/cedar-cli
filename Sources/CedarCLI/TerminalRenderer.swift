@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 import MLXLMCommon
 import ModelCraftKit
-import class ModelCraftKit.Thread
 
 enum ANSI {
     static let isColorEnabled: Bool = {
@@ -58,12 +57,9 @@ enum ANSI {
 
     static func bold(_ text: String) -> String { style(text, "1") }
     static func dim(_ text: String) -> String { style(text, "2") }
-    static func italic(_ text: String) -> String { style(text, "3") }
-    static func inverse(_ text: String) -> String { style(text, "7") }
     static func red(_ text: String) -> String { style(text, "31") }
     static func green(_ text: String) -> String { style(text, "32") }
     static func yellow(_ text: String) -> String { style(text, "33") }
-    static func blue(_ text: String) -> String { style(text, "34") }
     static func magenta(_ text: String) -> String { style(text, "35") }
     static func cyan(_ text: String) -> String { style(text, "36") }
     static func boldCyan(_ text: String) -> String { style(text, "1;36") }
@@ -320,7 +316,7 @@ final class TerminalRenderer {
         statusHandler?("Running \(toolCall.function.name)…")
     }
 
-    func handleToolProgress(toolName: String, description: String) {
+    func handleToolProgress(description: String) {
         if let statusHandler {
             statusHandler(description)
             return
@@ -511,49 +507,32 @@ final class TerminalRenderer {
     private typealias RGB = (UInt8, UInt8, UInt8)
 
     private static let logoPalette: [Character: RGB] = [
-        "K": (22, 26, 43),
-        "S": (146, 224, 255),
-        "W": (248, 252, 255),
-        "M": (78, 102, 194),
-        "G": (38, 168, 92),
-        "g": (22, 118, 68),
-        "R": (235, 72, 42),
-        "r": (176, 40, 34),
-        "O": (245, 132, 58),
-        "P": (250, 192, 156),
-        "D": (76, 58, 86),
-        "F": (255, 214, 170),
-        "f": (226, 162, 122),
-        "B": (245, 148, 140),
-        "p": (232, 70, 108),
-        "Y": (255, 214, 82),
-        "y": (255, 242, 166),
-        "L": (142, 184, 248),
-        "l": (96, 140, 222),
-        "A": (156, 120, 114),
+        "C": (135, 223, 123),
+        "B": (32, 195, 141),
+        "R": (17, 152, 125),
     ]
 
-    /// 16x16 pixel-art portrait of the ModelCraft icon (rendered as 8 terminal rows x 16 cols).
+    /// Cedar's three tiers rendered as eight rows of terminal half blocks.
     private static let logoGrid: [[Character]] = [
-        Array("..KKKKKKKKKKKK.."),
-        Array(".KSSSSSSSSSSSSK."),
-        Array("KSSSSKRRRRKSSSSK"),
-        Array("KSSSKPPOORRKWWWK"),
-        Array("KWWKPRRRRRRDKSSK"),
-        Array("KSSKFFKKFFKKrKSK"),
-        Array("KSSKFFFFFFFFrKSK"),
-        Array("KSSKFFWKFFWKfRSK"),
-        Array("KMMKFFKKFFKKfRMK"),
-        Array("KGGKFFBFpFBffKGK"),
-        Array("KGGKKFFFFFFfKGGK"),
-        Array("KGGyYKlLLLlKYyGK"),
-        Array("KGGYOKLLLLLKOOGK"),
-        Array("KGGGGKORKAAKGGgK"),
-        Array(".KGGGKORKAAKGGK."),
-        Array("..KKKKKKKKKKKK.."),
+        Array(".......CC......."),
+        Array("......CCCC......"),
+        Array(".....CCCCCC....."),
+        Array("....CCCCCCCC...."),
+        Array("...CCCC..CCCC..."),
+        Array("......BBBB......"),
+        Array(".....BBBBBB....."),
+        Array("....BBBBBBBB...."),
+        Array("..BBBBB..BBBBB.."),
+        Array("......RRRR......"),
+        Array(".....RRRRRR....."),
+        Array("...RRRRRRRRRR..."),
+        Array(".RRRRRRRRRRRRRR."),
+        Array("RRRR...RR...RRRR"),
+        Array(".......RR......."),
+        Array(".......RR......."),
     ]
 
-    private static func stdoutWidth() -> Int {
+    static func stdoutWidth() -> Int {
         var ws = winsize()
         if ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0, ws.ws_col > 20 {
             return Int(ws.ws_col)
@@ -616,7 +595,7 @@ final class TerminalRenderer {
         guard ANSI.isColorEnabled, isatty(STDOUT_FILENO) != 0, maxWidth >= 46 else {
             let modelLabel = model?.id ?? "No local model installed (run /model search or /model pull)"
             print("")
-            print("\(ANSI.boldCyan("ModelCraft")) \(ANSI.dim("CLI \(version)"))  \(ANSI.dim("•"))  \(modelLabel)")
+            print("\(ANSI.boldCyan("Cedar")) \(ANSI.dim("CLI \(version)"))  \(ANSI.dim("•"))  \(modelLabel)")
             print("\(ANSI.dim("cwd:")) \(dirText)\(branchSuffix)")
             print("")
             return
@@ -626,7 +605,7 @@ final class TerminalRenderer {
         let infoBudget = max(16, maxWidth - 22)
 
         let titleLine = ANSI.rgb(
-            truncateDisplayWidth("ModelCraft CLI \(version)", maxWidth: infoBudget),
+            truncateDisplayWidth("Cedar CLI \(version)", maxWidth: infoBudget),
             235, 72, 42,
             bold: true
         )

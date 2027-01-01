@@ -72,13 +72,8 @@ struct ComposerPopup {
 enum InteractivePrompt {
     fileprivate static let inputQueue = DispatchQueue(label: "com.zhanghongshen.modelcraft-cli.tty-input")
 
-    fileprivate enum TerminalTheme {
-        case light
-        case dark
-        case unknown
-    }
-
-    private static var cachedTerminalTheme: TerminalTheme?
+    @MainActor
+    private static var cachedTerminalTheme: ComposerBoxTheme?
 
     fileprivate enum KeyEvent {
         case character(Character)
@@ -102,6 +97,8 @@ enum InteractivePrompt {
         case ctrlU
         case ctrlV
         case ctrlW
+        case focusIn
+        case focusOut
         case eof
     }
 
@@ -182,7 +179,8 @@ enum InteractivePrompt {
 
     // MARK: - Codex-Style Composer with Live Inline Popup & Right-Aligned Status Line
 
-    fileprivate static func detectTerminalTheme(fd: Int32) -> TerminalTheme {
+    @MainActor
+    fileprivate static func detectTerminalTheme(fd: Int32) -> ComposerBoxTheme {
         if let cached = cachedTerminalTheme { return cached }
         guard ANSI.isColorEnabled else {
             cachedTerminalTheme = .unknown
@@ -190,11 +188,10 @@ enum InteractivePrompt {
         }
 
         // Only probe OSC 11 if no pending user typeahead is sitting on the TTY.
-        var check = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        if poll(&check, 1, 0) == 0 {
+        if waitReadable(fd: fd, timeoutMs: 0) == .timeout {
             writeFD(fd, "\u{001B}]11;?\u{0007}")
             var bytes: [UInt8] = []
-            while bytes.count < 64, let b = readByte(fd, timeoutMs: 35) {
+            while bytes.count < 64, let b = readByte(fd, timeoutMs: bytes.isEmpty ? 50 : 25) {
                 bytes.append(b)
                 if b == 0x07 { break } // BEL
                 if bytes.count >= 2 && bytes[bytes.count - 2] == 0x1B && b == 0x5C { break } // ST
@@ -211,7 +208,7 @@ enum InteractivePrompt {
                    let g = Int(parts[1].prefix(2), radix: 16),
                    let b = Int(parts[2].prefix(2), radix: 16) {
                     let luminance = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
-                    let theme: TerminalTheme = luminance >= 128 ? .light : .dark
+                    let theme: ComposerBoxTheme = luminance >= 128 ? .light : .dark
                     cachedTerminalTheme = theme
                     return theme
                 }
@@ -221,7 +218,7 @@ enum InteractivePrompt {
         if let colorfgbg = ProcessInfo.processInfo.environment["COLORFGBG"] {
             let parts = colorfgbg.split(separator: ";")
             if let last = parts.last, let bg = Int(last) {
-                let theme: TerminalTheme = (bg >= 7 && bg != 8) ? .light : .dark
+                let theme: ComposerBoxTheme = (bg >= 7 && bg != 8) ? .light : .dark
                 cachedTerminalTheme = theme
                 return theme
             }
@@ -237,6 +234,8 @@ enum InteractivePrompt {
         initialText: String = "",
         initialAttachments: [PastedAttachment] = [],
         history: [String],
+        sttService: STTService? = nil,
+        voiceMode: VoiceInputMode = .hold,
         statusLineProvider: @escaping @MainActor () -> String,
         popupProvider: @escaping @MainActor (_ text: String, _ cursor: Int) -> ComposerPopup?,
         onCyclePermission: @escaping @MainActor () -> Void
@@ -265,10 +264,31 @@ enum InteractivePrompt {
         raw.c_iflag &= ~UInt(IXON | ICRNL)
         raw.c_cc.16 = 1 // VMIN
         raw.c_cc.17 = 0 // VTIME
-        tcsetattr(fd, TCSAFLUSH, &raw)
-        defer { tcsetattr(fd, TCSAFLUSH, &original) }
+        tcsetattr(fd, TCSADRAIN, &raw)
+        defer { tcsetattr(fd, TCSADRAIN, &original) }
 
         let theme = detectTerminalTheme(fd: fd)
+        let voiceController = sttService.map { VoiceComposerController(sttService: $0, mode: voiceMode) }
+        let fnMonitor: FnKeyMonitor? = voiceController != nil ? FnKeyMonitor(mode: voiceMode) : nil
+        if fnMonitor != nil {
+            writeFD(fd, "\u{001B}[?1004h")
+        }
+        var composerActive = true
+        defer {
+            composerActive = false
+            fnMonitor?.isVoiceActive = nil
+            fnMonitor?.canStopVoice = nil
+            fnMonitor?.onStartRecording = nil
+            fnMonitor?.onStopRecording = nil
+            fnMonitor?.stop()
+            if fnMonitor != nil {
+                writeFD(fd, "\u{001B}[?1004l")
+            }
+            writeFD(fd, "\u{001B}[?25h")
+            voiceController?.onUpdate = nil
+            voiceController?.onTranscript = nil
+            voiceController?.cancel()
+        }
 
         var chars: [Character] = Array(initialText)
         var cursor = chars.count
@@ -415,6 +435,35 @@ enum InteractivePrompt {
             }
         }
 
+        func renderStyledBoxRow(
+            boxWidth: Int,
+            isFirstLine: Bool,
+            row: VoiceBoxRow
+        ) -> String {
+            let trailing = String(repeating: " ", count: max(0, boxWidth - 3 - row.plainWidth))
+            switch theme {
+            case .light:
+                let bg = ANSI.bgCode(243, 244, 246)
+                let pad = "\u{001B}[\(bg)m"
+                let chevron = isFirstLine
+                    ? "\u{001B}[1;\(ANSI.fgCode(31, 41, 55));\(bg)m›"
+                    : "\(pad) "
+                return "\(pad) \(chevron)\(pad) \(row.styledContent)\(pad)\(trailing)\u{001B}[0m"
+
+            case .dark:
+                let bg = ANSI.bgCode(36, 40, 50)
+                let pad = "\u{001B}[\(bg)m"
+                let chevron = isFirstLine
+                    ? "\u{001B}[1;\(ANSI.fgCode(245, 132, 58));\(bg)m›"
+                    : "\(pad) "
+                return "\(pad) \(chevron)\(pad) \(row.styledContent)\(pad)\(trailing)\u{001B}[0m"
+
+            case .unknown:
+                let prefix = isFirstLine ? " \(ANSI.boldCyan("›")) " : "   "
+                return prefix + row.styledContent
+            }
+        }
+
         func renderBoxPaddingRow(boxWidth: Int) -> String {
             switch theme {
             case .light:
@@ -426,24 +475,45 @@ enum InteractivePrompt {
             }
         }
 
+        var needsNoticeClearRedraw = false
+
         func redraw() {
+            guard composerActive else { return }
+            needsNoticeClearRedraw = false
             let (cols, rows) = terminalSize()
             let boxWidth = max(24, cols - 1)
             let innerCols = max(10, boxWidth - 4)
 
             let layout = layoutInputRows(innerCols: innerCols)
+            let voiceActive = voiceController?.isActive == true
+            let voiceBoxRows = voiceController?.renderBoxRows(innerCols: innerCols, theme: theme)
             var renderedRows: [String] = []
 
             // Codex-style padded composer box
             renderedRows.append(renderBoxPaddingRow(boxWidth: boxWidth))
             if chars.isEmpty {
-                let clippedPlaceholder = TerminalRenderer.truncateDisplayWidth(placeholder, maxWidth: innerCols)
-                renderedRows.append(renderBoxRow(
-                    boxWidth: boxWidth,
-                    isFirstLine: true,
-                    content: clippedPlaceholder,
-                    isPlaceholder: true
-                ))
+                if let voiceBoxRows, !voiceBoxRows.isEmpty {
+                    for (idx, voiceRow) in voiceBoxRows.enumerated() {
+                        renderedRows.append(renderStyledBoxRow(
+                            boxWidth: boxWidth,
+                            isFirstLine: idx == 0,
+                            row: voiceRow
+                        ))
+                    }
+                } else {
+                    let voiceHintSuffix = voiceMode == .hold ? "(Hold Fn to speak)" : "(Press Fn to speak)"
+                    let voiceHintPlaceholder = "\(placeholder) \(voiceHintSuffix)"
+                    let effectivePlaceholder = (voiceController != nil && ANSI.displayWidth(voiceHintPlaceholder) <= innerCols)
+                        ? voiceHintPlaceholder
+                        : placeholder
+                    let clippedPlaceholder = TerminalRenderer.truncateDisplayWidth(effectivePlaceholder, maxWidth: innerCols)
+                    renderedRows.append(renderBoxRow(
+                        boxWidth: boxWidth,
+                        isFirstLine: true,
+                        content: clippedPlaceholder,
+                        isPlaceholder: true
+                    ))
+                }
             } else {
                 for (rowIdx, rowText) in layout.rows.enumerated() {
                     renderedRows.append(renderBoxRow(
@@ -453,72 +523,28 @@ enum InteractivePrompt {
                         isPlaceholder: false
                     ))
                 }
+                if let voiceBoxRows, !voiceBoxRows.isEmpty {
+                    for voiceRow in voiceBoxRows {
+                        renderedRows.append(renderStyledBoxRow(
+                            boxWidth: boxWidth,
+                            isFirstLine: false,
+                            row: voiceRow
+                        ))
+                    }
+                }
             }
             renderedRows.append(renderBoxPaddingRow(boxWidth: boxWidth))
 
-            // Live inline popup OR footer status line
-            if let popup = activePopup {
-                if let header = popup.header, !header.isEmpty {
-                    let clippedHeader = TerminalRenderer.truncateDisplayWidth(header, maxWidth: max(8, boxWidth - 3))
-                    renderedRows.append("   \(ANSI.dim(clippedHeader))")
-                }
-
-                if popup.items.isEmpty {
-                    if let emptyMessage = popup.emptyMessage, !emptyMessage.isEmpty {
-                        let clipped = TerminalRenderer.truncateDisplayWidth(emptyMessage, maxWidth: max(8, boxWidth - 3))
-                        renderedRows.append("   \(ANSI.dim(clipped))")
-                    }
-                } else {
-                    let maxVisible = max(3, min(8, rows - layout.rows.count - 6))
-                    if popupSelected < popupScrollOffset {
-                        popupScrollOffset = popupSelected
-                    } else if popupSelected >= popupScrollOffset + maxVisible {
-                        popupScrollOffset = popupSelected - maxVisible + 1
-                    }
-                    popupScrollOffset = min(max(popupScrollOffset, 0), max(0, popup.items.count - maxVisible))
-
-                    let visibleEnd = min(popup.items.count, popupScrollOffset + maxVisible)
-                    for idx in popupScrollOffset..<visibleEnd {
-                        let item = popup.items[idx]
-                        let focused = idx == popupSelected
-                        let pointer = focused ? ANSI.boldCyan("❯") : " "
-                        let currentDot = item.isCurrent ? ANSI.green("● ") : ""
-                        let prefixWidth = 3 + (item.isCurrent ? 2 : 0)
-                        let remaining = max(10, boxWidth - prefixWidth)
-
-                        let titlePart: String
-                        let detailPart: String
-                        if let detail = item.detail, !detail.isEmpty {
-                            let detailWidth = ANSI.displayWidth(detail)
-                            if detailWidth + 6 < remaining {
-                                let clippedTitle = TerminalRenderer.truncateDisplayWidth(
-                                    item.title,
-                                    maxWidth: remaining - detailWidth - 2
-                                )
-                                titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
-                                detailPart = "  \(ANSI.dim(detail))"
-                            } else {
-                                let clippedTitle = TerminalRenderer.truncateDisplayWidth(item.title, maxWidth: remaining)
-                                titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
-                                detailPart = ""
-                            }
-                        } else {
-                            let clippedTitle = TerminalRenderer.truncateDisplayWidth(item.title, maxWidth: remaining)
-                            titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
-                            detailPart = ""
-                        }
-                        renderedRows.append(" \(pointer) \(currentDot)\(titlePart)\(detailPart)")
-                    }
-
-                    let actionHint = popup.actionHint ?? (popup.enterSubmits
-                        ? "↑/↓ select · Enter run · Tab complete · Esc close"
-                        : "↑/↓ select · Enter/Tab insert · Esc close")
-                    let fullHint = TerminalRenderer.truncateDisplayWidth(
-                        actionHint,
-                        maxWidth: max(8, boxWidth - 3)
-                    )
-                    renderedRows.append("   \(ANSI.dim(fullHint))")
-                }
+            // Live inline popup OR footer status line (never replaced by voice state)
+            if !voiceActive, let popup = activePopup {
+                let maxVisible = max(3, min(8, rows - layout.rows.count - 6))
+                renderedRows.append(contentsOf: renderPopupRows(
+                    popup: popup,
+                    selected: popupSelected,
+                    scrollOffset: &popupScrollOffset,
+                    boxWidth: boxWidth,
+                    maxVisible: maxVisible
+                ))
             } else {
                 let leftHintPlain = " ? for shortcuts"
                 let leftHintWidth = ANSI.displayWidth(leftHintPlain)
@@ -555,6 +581,7 @@ enum InteractivePrompt {
             if targetCol > 0 {
                 frame += "\u{001B}[\(targetCol)C"
             }
+            frame += voiceActive ? "\u{001B}[?25l" : "\u{001B}[?25h"
             frame += "\u{001B}[?2026l"
 
             writeFD(fd, frame)
@@ -566,7 +593,7 @@ enum InteractivePrompt {
             if lastCursorRowOffset > 0 {
                 frame += "\u{001B}[\(lastCursorRowOffset)A"
             }
-            frame += "\r\u{001B}[J\u{001B}[?2026l"
+            frame += "\r\u{001B}[J\u{001B}[?25h\u{001B}[?2026l"
             writeFD(fd, frame)
             lastCursorRowOffset = 0
         }
@@ -580,12 +607,81 @@ enum InteractivePrompt {
             redraw()
         }
 
+        voiceController?.onUpdate = {
+            guard composerActive else { return }
+            redraw()
+        }
+        voiceController?.onTranscript = { transcript in
+            guard composerActive else { return }
+            VoiceComposerController.insertTranscript(transcript, into: &chars, cursor: &cursor)
+            historyIndex = nil
+            popupDismissedText = nil
+            refreshPopup()
+            redraw()
+        }
+        fnMonitor?.isVoiceActive = {
+            voiceController?.isActive == true
+        }
+        fnMonitor?.canStopVoice = {
+            voiceController?.canStop == true
+        }
+        fnMonitor?.onStartRecording = {
+            guard composerActive else { return }
+            voiceController?.start()
+        }
+        fnMonitor?.onStopRecording = {
+            guard composerActive else { return }
+            voiceController?.stop()
+        }
+
         refreshPopup()
         redraw()
+        fnMonitor?.start()
 
         while true {
             let key = await readKeyAsync(fd: fd)
             switch key {
+            case .focusIn:
+                fnMonitor?.setTerminalFocused(true)
+                continue
+            case .focusOut:
+                fnMonitor?.setTerminalFocused(false)
+                continue
+            default:
+                fnMonitor?.noteTTYActivity()
+            }
+
+            if let voiceController, voiceController.isActive {
+                switch key {
+                case .enter:
+                    if voiceController.canStop {
+                        fnMonitor?.cancelActiveInteraction()
+                        voiceController.stop()
+                    }
+                case .escape, .ctrlC:
+                    fnMonitor?.cancelActiveInteraction()
+                    voiceController.cancel()
+                case .ctrlD, .eof:
+                    fnMonitor?.cancelActiveInteraction()
+                    voiceController.cancel()
+                    clearComposer()
+                    return nil
+                default:
+                    continue
+                }
+                continue
+            }
+
+            let hadVoiceNotice = voiceController?.transientNotice != nil
+            if hadVoiceNotice {
+                voiceController?.clearNotice()
+                needsNoticeClearRedraw = true
+            }
+
+            switch key {
+            case .focusIn, .focusOut:
+                break
+
             case .enter:
                 if let popup = activePopup,
                    !popup.items.isEmpty,
@@ -732,9 +828,9 @@ enum InteractivePrompt {
                 if let popup = activePopup, !popup.items.isEmpty {
                     popupSelected = (popupSelected - 1 + popup.items.count) % popup.items.count
                     redraw()
-                    continue
+                    break
                 }
-                guard !history.isEmpty else { continue }
+                guard !history.isEmpty else { break }
                 if let current = historyIndex {
                     if current > 0 {
                         historyIndex = current - 1
@@ -756,9 +852,9 @@ enum InteractivePrompt {
                 if let popup = activePopup, !popup.items.isEmpty {
                     popupSelected = (popupSelected + 1) % popup.items.count
                     redraw()
-                    continue
+                    break
                 }
-                guard let current = historyIndex else { continue }
+                guard let current = historyIndex else { break }
                 if current + 1 < history.count {
                     historyIndex = current + 1
                     chars = Array(history[historyIndex!])
@@ -807,6 +903,10 @@ enum InteractivePrompt {
                 clearComposer()
                 return nil
             }
+
+            if needsNoticeClearRedraw {
+                redraw()
+            }
         }
     }
 
@@ -849,10 +949,10 @@ enum InteractivePrompt {
         raw.c_iflag &= ~UInt(IXON | ICRNL)
         raw.c_cc.16 = 1
         raw.c_cc.17 = 0
-        tcsetattr(fd, TCSAFLUSH, &raw)
+        tcsetattr(fd, TCSADRAIN, &raw)
         defer {
             writeFD(fd, "\u{001B}[?25h")
-            tcsetattr(fd, TCSAFLUSH, &original)
+            tcsetattr(fd, TCSADRAIN, &original)
         }
 
         func terminalSize() -> (cols: Int, rows: Int) {
@@ -950,12 +1050,12 @@ enum InteractivePrompt {
                 render()
             case .enter:
                 if renderedLines > 0 {
-                    writeFD(fd, "\u{001B}[\(renderedLines)A\r\u{001B}[J")
+                    writeFD(fd, "\u{001B}[\(renderedLines + 1)A\r\u{001B}[J")
                 }
                 return options[selected]
             case .escape, .ctrlC, .ctrlD, .eof, .character("q"):
                 if renderedLines > 0 {
-                    writeFD(fd, "\u{001B}[\(renderedLines)A\r\u{001B}[J")
+                    writeFD(fd, "\u{001B}[\(renderedLines + 1)A\r\u{001B}[J")
                 }
                 return nil
             default:
@@ -999,10 +1099,10 @@ enum InteractivePrompt {
         raw.c_iflag &= ~UInt(IXON | ICRNL)
         raw.c_cc.16 = 1
         raw.c_cc.17 = 0
-        tcsetattr(fd, TCSAFLUSH, &raw)
+        tcsetattr(fd, TCSADRAIN, &raw)
         defer {
             writeFD(fd, "\u{001B}[?25h")
-            tcsetattr(fd, TCSAFLUSH, &original)
+            tcsetattr(fd, TCSADRAIN, &original)
         }
 
         var cursor = 0
@@ -1106,12 +1206,12 @@ enum InteractivePrompt {
                 render()
             case .enter:
                 if renderedLines > 0 {
-                    writeFD(fd, "\u{001B}[\(renderedLines)A\r\u{001B}[J")
+                    writeFD(fd, "\u{001B}[\(renderedLines + 1)A\r\u{001B}[J")
                 }
                 return activeItems()
             case .escape, .ctrlC, .ctrlD, .eof, .character("q"):
                 if renderedLines > 0 {
-                    writeFD(fd, "\u{001B}[\(renderedLines)A\r\u{001B}[J")
+                    writeFD(fd, "\u{001B}[\(renderedLines + 1)A\r\u{001B}[J")
                 }
                 return nil
             default:
@@ -1270,7 +1370,7 @@ enum InteractivePrompt {
 
     // MARK: - Low-level TTY Helpers
 
-    fileprivate static func isInteractiveTTY() -> Bool {
+    static func isInteractiveTTY() -> Bool {
         if isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0 {
             return true
         }
@@ -1313,23 +1413,11 @@ enum InteractivePrompt {
         var bytes: [UInt8] = []
         while !token.isCancelled {
             if wakeReadFD >= 0 {
-                var pfds = [
-                    pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
-                    pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
-                ]
-                let ready = poll(&pfds, 2, -1)
-                if ready < 0 {
-                    if errno == EINTR { continue }
+                switch waitReadable(fd: fd, wakeFD: wakeReadFD, timeoutMs: nil) {
+                case .fdReady:
+                    if token.isCancelled { return nil }
+                case .wakeReady, .error, .timeout:
                     return nil
-                }
-                if token.isCancelled || (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                    return nil
-                }
-                if (pfds[0].revents & Int16(POLLERR | POLLNVAL)) != 0 {
-                    return nil
-                }
-                if (pfds[0].revents & Int16(POLLIN | POLLHUP)) == 0 {
-                    continue
                 }
             }
 
@@ -1353,6 +1441,92 @@ enum InteractivePrompt {
         return nil
     }
 
+    fileprivate enum WaitReadableResult {
+        case fdReady
+        case wakeReady
+        case timeout
+        case error
+    }
+
+    private static func fdSet(_ fd: Int32, in set: inout fd_set) {
+        guard fd >= 0 && fd < FD_SETSIZE else { return }
+        let byteOffset = (Int(fd) / 32) * MemoryLayout<UInt32>.size
+        let mask = UInt32(1) << UInt32(Int(fd) % 32)
+        withUnsafeMutableBytes(of: &set) { raw in
+            let current = raw.load(fromByteOffset: byteOffset, as: UInt32.self)
+            raw.storeBytes(of: current | mask, toByteOffset: byteOffset, as: UInt32.self)
+        }
+    }
+
+    private static func fdIsSet(_ fd: Int32, in set: inout fd_set) -> Bool {
+        guard fd >= 0 && fd < FD_SETSIZE else { return false }
+        let byteOffset = (Int(fd) / 32) * MemoryLayout<UInt32>.size
+        let mask = UInt32(1) << UInt32(Int(fd) % 32)
+        return withUnsafeBytes(of: &set) { raw in
+            (raw.load(fromByteOffset: byteOffset, as: UInt32.self) & mask) != 0
+        }
+    }
+
+    /// Uses `select(2)` rather than `poll(2)` because macOS returns `POLLNVAL` when polling `/dev/tty`.
+    fileprivate static func waitReadable(
+        fd: Int32,
+        wakeFD: Int32 = -1,
+        timeoutMs: Int32? = nil
+    ) -> WaitReadableResult {
+        guard fd >= 0 && fd < FD_SETSIZE else { return .error }
+        let validWakeFD = (wakeFD >= 0 && wakeFD < FD_SETSIZE) ? wakeFD : -1
+        let nfds = max(fd, validWakeFD) + 1
+
+        let deadlineNs: UInt64?
+        if let timeoutMs {
+            let clampedMs = max(0, Int64(timeoutMs))
+            deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clampedMs) * 1_000_000
+        } else {
+            deadlineNs = nil
+        }
+
+        while true {
+            var readSet = fd_set()
+            fdSet(fd, in: &readSet)
+            if validWakeFD >= 0 {
+                fdSet(validWakeFD, in: &readSet)
+            }
+
+            let ready: Int32
+            if let deadlineNs {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let remainingNs = deadlineNs > now ? (deadlineNs - now) : 0
+                let remainingUs = remainingNs / 1_000
+                var tv = timeval(
+                    tv_sec: Int(remainingUs / 1_000_000),
+                    tv_usec: __darwin_suseconds_t(remainingUs % 1_000_000)
+                )
+                ready = Darwin.select(nfds, &readSet, nil, nil, &tv)
+            } else {
+                ready = Darwin.select(nfds, &readSet, nil, nil, nil)
+            }
+
+            if ready < 0 {
+                if errno == EINTR {
+                    if let deadlineNs, DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                        return .timeout
+                    }
+                    continue
+                }
+                return .error
+            }
+            if ready == 0 {
+                return .timeout
+            }
+            if validWakeFD >= 0, fdIsSet(validWakeFD, in: &readSet) {
+                return .wakeReady
+            }
+            if fdIsSet(fd, in: &readSet) {
+                return .fdReady
+            }
+        }
+    }
+
     fileprivate static func readKeyCancellable(
         fd: Int32,
         wakeReadFD: Int32,
@@ -1362,26 +1536,15 @@ enum InteractivePrompt {
             inputQueue.async {
                 while !token.isCancelled {
                     if wakeReadFD >= 0 {
-                        var pfds = [
-                            pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
-                            pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
-                        ]
-                        let ready = poll(&pfds, 2, -1)
-                        if ready < 0 {
-                            if errno == EINTR { continue }
+                        switch waitReadable(fd: fd, wakeFD: wakeReadFD, timeoutMs: nil) {
+                        case .fdReady:
+                            if token.isCancelled {
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                        case .wakeReady, .error, .timeout:
                             continuation.resume(returning: nil)
                             return
-                        }
-                        if token.isCancelled || (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                            continuation.resume(returning: nil)
-                            return
-                        }
-                        if (pfds[0].revents & Int16(POLLERR | POLLNVAL)) != 0 {
-                            continuation.resume(returning: nil)
-                            return
-                        }
-                        if (pfds[0].revents & Int16(POLLIN | POLLHUP)) == 0 {
-                            continue
                         }
                     }
                     let key = readKeyBlocking(fd: fd)
@@ -1403,13 +1566,15 @@ enum InteractivePrompt {
 
     private static func readByte(_ fd: Int32, timeoutMs: Int32? = nil) -> UInt8? {
         if let timeoutMs {
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, timeoutMs)
-            guard ready > 0 else { return nil }
+            guard waitReadable(fd: fd, timeoutMs: timeoutMs) == .fdReady else { return nil }
         }
         var byte: UInt8 = 0
-        let count = Darwin.read(fd, &byte, 1)
-        return count == 1 ? byte : nil
+        while true {
+            let count = Darwin.read(fd, &byte, 1)
+            if count == 1 { return byte }
+            if count < 0 && errno == EINTR { continue }
+            return nil
+        }
     }
 
     fileprivate static func readKeyBlocking(fd: Int32) -> KeyEvent {
@@ -1437,6 +1602,8 @@ enum InteractivePrompt {
                 case 0x44: return .left
                 case 0x48: return .home
                 case 0x46: return .end
+                case 0x49: return .focusIn // ESC [ I
+                case 0x4F: return .focusOut // ESC [ O
                 case 0x5A: return .shiftTab // ESC [ Z
                 case 0x33: // ESC [ 3 ~ (Delete)
                     _ = readByte(fd, timeoutMs: 25)
@@ -1494,6 +1661,79 @@ enum InteractivePrompt {
         }
     }
 
+    fileprivate static func renderPopupRows(
+        popup: ComposerPopup,
+        selected: Int,
+        scrollOffset: inout Int,
+        boxWidth: Int,
+        maxVisible: Int
+    ) -> [String] {
+        var rows: [String] = []
+        if let header = popup.header, !header.isEmpty {
+            let clippedHeader = TerminalRenderer.truncateDisplayWidth(header, maxWidth: max(8, boxWidth - 3))
+            rows.append("   \(ANSI.dim(clippedHeader))")
+        }
+
+        if popup.items.isEmpty {
+            if let emptyMessage = popup.emptyMessage, !emptyMessage.isEmpty {
+                let clipped = TerminalRenderer.truncateDisplayWidth(emptyMessage, maxWidth: max(8, boxWidth - 3))
+                rows.append("   \(ANSI.dim(clipped))")
+            }
+            return rows
+        }
+
+        let visibleCount = max(1, maxVisible)
+        if selected < scrollOffset {
+            scrollOffset = selected
+        } else if selected >= scrollOffset + visibleCount {
+            scrollOffset = selected - visibleCount + 1
+        }
+        scrollOffset = min(max(scrollOffset, 0), max(0, popup.items.count - visibleCount))
+
+        let visibleEnd = min(popup.items.count, scrollOffset + visibleCount)
+        for idx in scrollOffset..<visibleEnd {
+            let item = popup.items[idx]
+            let focused = idx == selected
+            let pointer = focused ? ANSI.boldCyan("❯") : " "
+            let currentDot = item.isCurrent ? ANSI.green("● ") : ""
+            let prefixWidth = 3 + (item.isCurrent ? 2 : 0)
+            let remaining = max(10, boxWidth - prefixWidth)
+
+            let titlePart: String
+            let detailPart: String
+            if let detail = item.detail, !detail.isEmpty {
+                let detailWidth = ANSI.displayWidth(detail)
+                if detailWidth + 6 < remaining {
+                    let clippedTitle = TerminalRenderer.truncateDisplayWidth(
+                        item.title,
+                        maxWidth: remaining - detailWidth - 2
+                    )
+                    titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
+                    detailPart = "  \(ANSI.dim(detail))"
+                } else {
+                    let clippedTitle = TerminalRenderer.truncateDisplayWidth(item.title, maxWidth: remaining)
+                    titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
+                    detailPart = ""
+                }
+            } else {
+                let clippedTitle = TerminalRenderer.truncateDisplayWidth(item.title, maxWidth: remaining)
+                titlePart = focused ? ANSI.bold(clippedTitle) : clippedTitle
+                detailPart = ""
+            }
+            rows.append(" \(pointer) \(currentDot)\(titlePart)\(detailPart)")
+        }
+
+        let actionHint = popup.actionHint ?? (popup.enterSubmits
+            ? "↑/↓ select · Enter run · Tab complete · Esc close"
+            : "↑/↓ select · Enter/Tab insert · Esc close")
+        let fullHint = TerminalRenderer.truncateDisplayWidth(
+            actionHint,
+            maxWidth: max(8, boxWidth - 3)
+        )
+        rows.append("   \(ANSI.dim(fullHint))")
+        return rows
+    }
+
     fileprivate static func truncateToDisplayWidth(_ ansiText: String, maxWidth: Int) -> String {
         guard maxWidth > 4 else { return "" }
         if ANSI.displayWidth(ansiText) <= maxWidth {
@@ -1517,22 +1757,27 @@ enum InteractivePrompt {
 
 /// Docked bottom Codex-style composer active while an agent turn is streaming.
 /// Keeps streamed output committed to scrollback above the composer and lets the user
-/// queue follow-up messages, paste attachments, cycle permissions, or stop with Ctrl+C.
+/// steer the current turn, run slash/shell commands with live popups, paste attachments,
+/// cycle permissions, or stop with Ctrl+C.
 @MainActor
 final class LiveTurnComposer {
     private static let spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
     private let placeholder: String
     private let statusLineProvider: @MainActor () -> String
-    private let queuedPreviewsProvider: @MainActor () -> [String]
-    private let onQueueMessage: @MainActor (_ text: String, _ attachments: [PastedAttachment]) -> Void
-    private let onPopLastQueued: @MainActor () -> (text: String, attachments: [PastedAttachment])?
+    private let popupProvider: (@MainActor (_ text: String, _ cursor: Int) -> ComposerPopup?)?
+    private let onSendMessage: @MainActor (_ text: String, _ attachments: [PastedAttachment], _ dock: LiveTurnComposer) -> Void
+    private let onCommand: (@MainActor (_ command: String, _ dock: LiveTurnComposer) -> Void)?
     private let onCyclePermission: @MainActor () -> Void
     private let onInterrupt: @MainActor () -> Void
+    private let voiceController: VoiceComposerController?
+    private let fnMonitor: FnKeyMonitor?
+    private var voiceMode: VoiceInputMode
+    private var focusReportingEnabled = false
 
     private var fd: Int32 = -1
     private var originalTermios: termios?
-    private var theme: InteractivePrompt.TerminalTheme = .unknown
+    private var theme: ComposerBoxTheme = .unknown
     private var wakeReadFD: Int32 = -1
     private var cancelToken: InteractivePrompt.LineReadCancelToken?
     private var keyTask: Task<Void, Never>?
@@ -1543,33 +1788,108 @@ final class LiveTurnComposer {
     private var pastedAttachments: [PastedAttachment] = []
     private var attachmentCounts: [String: Int] = [:]
 
+    private var activePopup: ComposerPopup? = nil
+    private var activePopupKey: String? = nil
+    private var popupSelected = 0
+    private var popupScrollOffset = 0
+    private var popupDismissedText: String? = nil
+
     private var currentStreamLine = ""
     private var renderedStreamRows = 0
     private var dockCursorRowOffset = 0
     private var transientStatus: String? = nil
     private var spinnerIndex = 0
     private(set) var isActive = false
+    private var isStopped = false
+    private var isSuspended = false
+    private var bufferedOutputWhileSuspended = ""
+    private var ttyLockHeld = false
+    private var ttyLockWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         placeholder: String = "Ask Anything.",
+        sttService: STTService? = nil,
+        voiceMode: VoiceInputMode = .hold,
         statusLineProvider: @escaping @MainActor () -> String,
-        queuedPreviewsProvider: @escaping @MainActor () -> [String],
-        onQueueMessage: @escaping @MainActor (_ text: String, _ attachments: [PastedAttachment]) -> Void,
-        onPopLastQueued: @escaping @MainActor () -> (text: String, attachments: [PastedAttachment])?,
+        popupProvider: (@MainActor (_ text: String, _ cursor: Int) -> ComposerPopup?)? = nil,
+        onSendMessage: @escaping @MainActor (_ text: String, _ attachments: [PastedAttachment], _ dock: LiveTurnComposer) -> Void,
+        onCommand: (@MainActor (_ command: String, _ dock: LiveTurnComposer) -> Void)? = nil,
         onCyclePermission: @escaping @MainActor () -> Void,
         onInterrupt: @escaping @MainActor () -> Void
     ) {
         self.placeholder = placeholder
+        self.voiceMode = voiceMode
+        self.voiceController = sttService.map { VoiceComposerController(sttService: $0, mode: voiceMode) }
+        self.fnMonitor = sttService != nil ? FnKeyMonitor(mode: voiceMode) : nil
         self.statusLineProvider = statusLineProvider
-        self.queuedPreviewsProvider = queuedPreviewsProvider
-        self.onQueueMessage = onQueueMessage
-        self.onPopLastQueued = onPopLastQueued
+        self.popupProvider = popupProvider
+        self.onSendMessage = onSendMessage
+        self.onCommand = onCommand
         self.onCyclePermission = onCyclePermission
         self.onInterrupt = onInterrupt
+
+        self.voiceController?.onUpdate = { [weak self] in
+            self?.redrawDockOnly()
+        }
+        self.voiceController?.onTranscript = { [weak self] transcript in
+            guard let self else { return }
+            VoiceComposerController.insertTranscript(transcript, into: &self.chars, cursor: &self.cursor)
+            self.popupDismissedText = nil
+            self.refreshPopup()
+            self.redrawDockOnly()
+        }
+        self.voiceController?.onError = { [weak self] error in
+            self?.insertNotice("\(ANSI.boldRed("Voice error:")) \(error.localizedDescription)\n")
+        }
+        self.fnMonitor?.isVoiceActive = { [weak self] in
+            self?.voiceController?.isActive == true
+        }
+        self.fnMonitor?.canStopVoice = { [weak self] in
+            self?.voiceController?.canStop == true
+        }
+        self.fnMonitor?.onStartRecording = { [weak self] in
+            guard let self, self.isActive, !self.isStopped else { return }
+            self.voiceController?.start()
+        }
+        self.fnMonitor?.onStopRecording = { [weak self] in
+            guard let self, self.isActive else { return }
+            self.voiceController?.stop()
+        }
     }
 
-    func start() {
-        guard !isActive, InteractivePrompt.isInteractiveTTY() else { return }
+    func setVoiceMode(_ mode: VoiceInputMode, notice: String? = nil) {
+        voiceMode = mode
+        voiceController?.mode = mode
+        fnMonitor?.mode = mode
+        if let notice {
+            showOperationNotice(notice)
+        } else {
+            redrawDockOnly()
+        }
+    }
+
+    func showOperationNotice(_ text: String, isError: Bool = false) {
+        if let voiceController {
+            voiceController.showNotice(text, isError: isError)
+        } else {
+            insertNotice(text + "\n")
+        }
+    }
+
+    private func enableFocusReportingIfNeeded() {
+        guard !focusReportingEnabled, isActive, fd >= 0 else { return }
+        InteractivePrompt.writeFD(fd, "\u{001B}[?1004h")
+        focusReportingEnabled = true
+    }
+
+    private func disableFocusReportingIfNeeded() {
+        guard focusReportingEnabled, fd >= 0 else { return }
+        InteractivePrompt.writeFD(fd, "\u{001B}[?1004l")
+        focusReportingEnabled = false
+    }
+
+    func start(flushBufferedOutput: Bool = false) {
+        guard !isActive, !isStopped, InteractivePrompt.isInteractiveTTY() else { return }
         let opened = open("/dev/tty", O_RDWR)
         guard opened >= 0 else { return }
 
@@ -1583,7 +1903,7 @@ final class LiveTurnComposer {
         raw.c_iflag &= ~UInt(IXON | ICRNL)
         raw.c_cc.16 = 1
         raw.c_cc.17 = 0
-        tcsetattr(opened, TCSAFLUSH, &raw)
+        tcsetattr(opened, TCSADRAIN, &raw)
 
         self.fd = opened
         self.originalTermios = original
@@ -1602,23 +1922,96 @@ final class LiveTurnComposer {
             self.cancelToken = InteractivePrompt.LineReadCancelToken(writeFD: -1)
         }
 
+        refreshPopup()
         drawInitialDock()
+        if flushBufferedOutput, !bufferedOutputWhileSuspended.isEmpty {
+            let pending = bufferedOutputWhileSuspended
+            bufferedOutputWhileSuspended = ""
+            appendOutput(pending)
+        }
+        if fnMonitor != nil {
+            enableFocusReportingIfNeeded()
+            fnMonitor?.start()
+        }
         startLoops()
     }
 
-    func suspend() async {
-        guard isActive else { return }
-        await detachTTY()
+    private func acquireTTYLock() async {
+        if !ttyLockHeld {
+            ttyLockHeld = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            ttyLockWaiters.append(continuation)
+        }
     }
 
-    func resume() {
-        guard !isActive else { return }
-        start()
+    private func releaseTTYLock() {
+        if !ttyLockWaiters.isEmpty {
+            let next = ttyLockWaiters.removeFirst()
+            next.resume()
+        } else {
+            ttyLockHeld = false
+        }
+    }
+
+    /// Exclusively suspends the live composer so an interactive TTY prompt (picker,
+    /// configurator, tool approval, or user input) can own `/dev/tty` cleanly while
+    /// streamed output is buffered and flushed upon resume.
+    func withSuspendedTTY<T>(_ operation: @MainActor () async -> T) async -> T {
+        await acquireTTYLock()
+        isSuspended = true
+        fnMonitor?.stop()
+        voiceController?.cancel()
+        if isActive {
+            await detachTTY()
+        }
+        defer {
+            isSuspended = false
+            let hasWaiter = !ttyLockWaiters.isEmpty
+            releaseTTYLock()
+            if !hasWaiter && !isStopped && !isActive {
+                start(flushBufferedOutput: true)
+            }
+        }
+        return await operation()
+    }
+
+    func markStopping() {
+        isStopped = true
+        fnMonitor?.stop()
+        voiceController?.cancel()
     }
 
     func stop() async -> (text: String, attachments: [PastedAttachment]) {
+        if !isStopped, isActive, let voiceController, voiceController.isActive {
+            transientStatus = voiceMode == .hold
+                ? "Reply finished — release Fn to finish or Esc to cancel voice"
+                : "Reply finished — press Fn to finish or Esc to cancel voice"
+            redrawDockOnly()
+            await voiceController.waitUntilIdle()
+        }
+        isStopped = true
+        await acquireTTYLock()
+        defer { releaseTTYLock() }
+        fnMonitor?.isVoiceActive = nil
+        fnMonitor?.canStopVoice = nil
+        fnMonitor?.onStartRecording = nil
+        fnMonitor?.onStopRecording = nil
+        fnMonitor?.stop()
+        voiceController?.onUpdate = nil
+        voiceController?.onTranscript = nil
+        voiceController?.onError = nil
+        voiceController?.cancel()
         if isActive {
             await detachTTY()
+        }
+        if !bufferedOutputWhileSuspended.isEmpty {
+            let pending = bufferedOutputWhileSuspended
+            bufferedOutputWhileSuspended = ""
+            if let data = pending.data(using: .utf8) {
+                FileHandle.standardOutput.write(data)
+            }
         }
         let finalText = String(chars)
         let activeAttachments = pastedAttachments.filter { finalText.contains($0.placeholder) }
@@ -1634,12 +2027,17 @@ final class LiveTurnComposer {
 
     func refreshDock() {
         if isActive {
+            refreshPopup()
             redrawDockOnly()
         }
     }
 
     func appendOutput(_ chunk: String) {
         guard !chunk.isEmpty else { return }
+        if isSuspended {
+            bufferedOutputWhileSuspended.append(chunk)
+            return
+        }
         guard isActive, fd >= 0 else {
             if let data = chunk.data(using: .utf8) {
                 FileHandle.standardOutput.write(data)
@@ -1661,7 +2059,7 @@ final class LiveTurnComposer {
             currentStreamLine = combined
         }
 
-        let (cols, _) = terminalSize()
+        let (cols, rows) = terminalSize()
         let upTotal = dockCursorRowOffset + renderedStreamRows
         var frame = "\u{001B}[?2026h"
         if upTotal > 0 {
@@ -1677,7 +2075,51 @@ final class LiveTurnComposer {
             renderedStreamRows = 0
         }
 
-        let dock = renderDockFrame(cols: cols)
+        let dock = renderDockFrame(cols: cols, rows: rows)
+        frame += dock.content
+        frame += "\u{001B}[?2026l"
+
+        InteractivePrompt.writeFD(fd, frame)
+        dockCursorRowOffset = dock.cursorRowOffset
+    }
+
+    /// Commits a self-contained notice or command output block into scrollback above any
+    /// in-progress streaming line so command output never splits an assistant sentence.
+    func insertNotice(_ text: String) {
+        guard !text.isEmpty else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "")
+        let block = normalized.hasSuffix("\n") ? normalized : normalized + "\n"
+
+        if isSuspended {
+            bufferedOutputWhileSuspended.append(block)
+            return
+        }
+        guard isActive, fd >= 0 else {
+            if let data = block.data(using: .utf8) {
+                FileHandle.standardOutput.write(data)
+            }
+            return
+        }
+
+        let (cols, rows) = terminalSize()
+        let upTotal = dockCursorRowOffset + renderedStreamRows
+        var frame = "\u{001B}[?2026h"
+        if upTotal > 0 {
+            frame += "\u{001B}[\(upTotal)A"
+        }
+        frame += "\r\u{001B}[J"
+        frame += block
+
+        if !currentStreamLine.isEmpty {
+            frame += currentStreamLine + "\n"
+            renderedStreamRows = ANSI.visualRowCount(of: currentStreamLine, termCols: cols)
+        } else {
+            renderedStreamRows = 0
+        }
+
+        let dock = renderDockFrame(cols: cols, rows: rows)
         frame += dock.content
         frame += "\u{001B}[?2026l"
 
@@ -1687,6 +2129,7 @@ final class LiveTurnComposer {
 
     private func detachTTY() async {
         isActive = false
+        fnMonitor?.stop()
         spinnerTask?.cancel()
         spinnerTask = nil
 
@@ -1704,18 +2147,19 @@ final class LiveTurnComposer {
         }
 
         if fd >= 0 {
+            disableFocusReportingIfNeeded()
             var frame = "\u{001B}[?2026h"
             if dockCursorRowOffset > 0 {
                 frame += "\u{001B}[\(dockCursorRowOffset)A"
             }
-            frame += "\r\u{001B}[J\u{001B}[?2026l"
+            frame += "\r\u{001B}[J\u{001B}[?25h\u{001B}[?2026l"
             InteractivePrompt.writeFD(fd, frame)
             dockCursorRowOffset = 0
             renderedStreamRows = 0
             currentStreamLine = ""
 
             if var original = originalTermios {
-                tcsetattr(fd, TCSAFLUSH, &original)
+                tcsetattr(fd, TCSADRAIN, &original)
                 originalTermios = nil
             }
             Darwin.close(fd)
@@ -1747,30 +2191,168 @@ final class LiveTurnComposer {
                 ) else {
                     break
                 }
+                if case .eof = key { break }
                 guard let self, self.isActive else { break }
                 self.handleKey(key)
             }
         }
     }
 
+    private func refreshPopup() {
+        guard let popupProvider else {
+            activePopup = nil
+            activePopupKey = nil
+            popupSelected = 0
+            popupScrollOffset = 0
+            return
+        }
+        let text = String(chars)
+        if let dismissed = popupDismissedText, dismissed == text {
+            activePopup = nil
+            activePopupKey = nil
+            return
+        }
+        popupDismissedText = nil
+
+        let next = popupProvider(text, cursor)
+        guard let next else {
+            activePopup = nil
+            activePopupKey = nil
+            popupSelected = 0
+            popupScrollOffset = 0
+            return
+        }
+
+        let previousSelectedID: String?
+        if activePopupKey == next.key,
+           let prev = activePopup,
+           popupSelected >= 0,
+           popupSelected < prev.items.count {
+            previousSelectedID = prev.items[popupSelected].id
+        } else {
+            previousSelectedID = nil
+        }
+
+        activePopup = next
+        if activePopupKey != next.key {
+            activePopupKey = next.key
+            popupSelected = next.items.isEmpty ? 0 : min(max(next.defaultIndex, 0), next.items.count - 1)
+            popupScrollOffset = 0
+        } else if let prevID = previousSelectedID,
+                  let keptIdx = next.items.firstIndex(where: { $0.id == prevID }) {
+            popupSelected = keptIdx
+        } else {
+            popupSelected = next.items.isEmpty ? 0 : min(max(next.defaultIndex, 0), next.items.count - 1)
+            popupScrollOffset = 0
+        }
+    }
+
+    private func applyCompletion(_ text: String) {
+        chars = Array(text)
+        cursor = chars.count
+        popupDismissedText = nil
+        refreshPopup()
+        redrawDockOnly()
+    }
+
+    private func submitInput(_ text: String, attachments: [PastedAttachment]) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isStopped, !trimmed.isEmpty else { return }
+        chars.removeAll()
+        cursor = 0
+        pastedAttachments.removeAll()
+        attachmentCounts.removeAll()
+        popupDismissedText = nil
+        refreshPopup()
+
+        if let onCommand, (trimmed.hasPrefix("/") || trimmed == "?" || trimmed.hasPrefix("!")) {
+            redrawDockOnly()
+            onCommand(trimmed, self)
+        } else {
+            onSendMessage(trimmed, attachments, self)
+            redrawDockOnly()
+        }
+    }
+
     private func handleKey(_ key: InteractivePrompt.KeyEvent) {
         switch key {
+        case .focusIn:
+            fnMonitor?.setTerminalFocused(true)
+            return
+        case .focusOut:
+            fnMonitor?.setTerminalFocused(false)
+            return
+        default:
+            fnMonitor?.noteTTYActivity()
+        }
+
+        if let voiceController, voiceController.isActive {
+            switch key {
+            case .enter:
+                if voiceController.canStop {
+                    fnMonitor?.cancelActiveInteraction()
+                    voiceController.stop()
+                }
+            case .escape, .ctrlC, .eof:
+                fnMonitor?.cancelActiveInteraction()
+                voiceController.cancel()
+            default:
+                break
+            }
+            return
+        }
+
+        let hadVoiceNotice = voiceController?.transientNotice != nil
+        if hadVoiceNotice {
+            voiceController?.clearNotice()
+        }
+
+        switch key {
+        case .focusIn, .focusOut:
+            break
+
         case .ctrlC:
             onInterrupt()
 
         case .enter:
+            if let popup = activePopup,
+               !popup.items.isEmpty,
+               popupSelected >= 0,
+               popupSelected < popup.items.count {
+                let item = popup.items[popupSelected]
+                if popup.enterSubmits, let submit = item.submitText {
+                    let activeAttachments = pastedAttachments.filter { submit.contains($0.placeholder) }
+                    submitInput(submit, attachments: activeAttachments)
+                    return
+                } else if let completion = item.completionText {
+                    applyCompletion(completion)
+                    return
+                } else {
+                    return
+                }
+            }
             let finalText = String(chars).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !finalText.isEmpty else { return }
             let activeAttachments = pastedAttachments.filter { finalText.contains($0.placeholder) }
-            chars.removeAll()
-            cursor = 0
-            pastedAttachments.removeAll()
-            attachmentCounts.removeAll()
-            onQueueMessage(finalText, activeAttachments)
-            redrawDockOnly()
+            submitInput(finalText, attachments: activeAttachments)
+
+        case .tab:
+            if let popup = activePopup, !popup.items.isEmpty {
+                if popupSelected >= 0,
+                   popupSelected < popup.items.count,
+                   let completion = popup.items[popupSelected].completionText {
+                    applyCompletion(completion)
+                }
+            } else {
+                chars.insert(" ", at: cursor)
+                cursor += 1
+                refreshPopup()
+                redrawDockOnly()
+            }
 
         case .shiftTab:
             onCyclePermission()
+            refreshPopup()
             redrawDockOnly()
 
         case .ctrlV:
@@ -1782,11 +2364,13 @@ final class LiveTurnComposer {
                 let insertion = Array((needsLeadingSpace ? " " : "") + tokenText + " ")
                 chars.insert(contentsOf: insertion, at: cursor)
                 cursor += insertion.count
+                refreshPopup()
                 redrawDockOnly()
             case .text(let pasted):
                 let insertion = Array(pasted)
                 chars.insert(contentsOf: insertion, at: cursor)
                 cursor += insertion.count
+                refreshPopup()
                 redrawDockOnly()
             case .empty:
                 break
@@ -1795,11 +2379,7 @@ final class LiveTurnComposer {
         case .character(let ch):
             chars.insert(ch, at: cursor)
             cursor += 1
-            redrawDockOnly()
-
-        case .tab:
-            chars.insert(" ", at: cursor)
-            cursor += 1
+            refreshPopup()
             redrawDockOnly()
 
         case .backspace:
@@ -1813,45 +2393,53 @@ final class LiveTurnComposer {
                     chars.remove(at: cursor - 1)
                     cursor -= 1
                 }
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .delete, .ctrlD:
             if cursor < chars.count {
                 chars.remove(at: cursor)
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .left:
             if cursor > 0 {
                 cursor -= 1
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .right:
             if cursor < chars.count {
                 cursor += 1
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .home, .ctrlA:
             cursor = 0
+            refreshPopup()
             redrawDockOnly()
 
         case .end, .ctrlE:
             cursor = chars.count
+            refreshPopup()
             redrawDockOnly()
 
         case .ctrlU:
             if cursor > 0 {
                 chars.removeFirst(cursor)
                 cursor = 0
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .ctrlK:
             if cursor < chars.count {
                 chars.removeSubrange(cursor..<chars.count)
+                refreshPopup()
                 redrawDockOnly()
             }
 
@@ -1862,25 +2450,32 @@ final class LiveTurnComposer {
                 while idx > 0 && !chars[idx - 1].isWhitespace { idx -= 1 }
                 chars.removeSubrange(idx..<cursor)
                 cursor = idx
+                refreshPopup()
                 redrawDockOnly()
             }
 
         case .up:
-            if chars.isEmpty, let popped = onPopLastQueued() {
-                chars = Array(popped.text)
-                cursor = chars.count
-                pastedAttachments = popped.attachments
-                attachmentCounts.removeAll()
-                for item in popped.attachments {
-                    let trimmed = item.placeholder.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                    if let kind = trimmed.split(separator: " ").first.map(String.init) {
-                        attachmentCounts[kind, default: 0] += 1
-                    }
-                }
+            if let popup = activePopup, !popup.items.isEmpty {
+                popupSelected = (popupSelected - 1 + popup.items.count) % popup.items.count
                 redrawDockOnly()
             }
 
-        case .down, .escape, .eof:
+        case .down:
+            if let popup = activePopup, !popup.items.isEmpty {
+                popupSelected = (popupSelected + 1) % popup.items.count
+                redrawDockOnly()
+            }
+
+        case .escape:
+            if activePopup != nil {
+                popupDismissedText = String(chars)
+                refreshPopup()
+                redrawDockOnly()
+            } else if hadVoiceNotice {
+                redrawDockOnly()
+            }
+
+        case .eof:
             break
         }
     }
@@ -1897,8 +2492,8 @@ final class LiveTurnComposer {
 
     private func drawInitialDock() {
         guard isActive, fd >= 0 else { return }
-        let (cols, _) = terminalSize()
-        let dock = renderDockFrame(cols: cols)
+        let (cols, rows) = terminalSize()
+        let dock = renderDockFrame(cols: cols, rows: rows)
         let frame = "\u{001B}[?2026h\(dock.content)\u{001B}[?2026l"
         InteractivePrompt.writeFD(fd, frame)
         dockCursorRowOffset = dock.cursorRowOffset
@@ -1906,13 +2501,13 @@ final class LiveTurnComposer {
 
     private func redrawDockOnly() {
         guard isActive, fd >= 0 else { return }
-        let (cols, _) = terminalSize()
+        let (cols, rows) = terminalSize()
         var frame = "\u{001B}[?2026h"
         if dockCursorRowOffset > 0 {
             frame += "\u{001B}[\(dockCursorRowOffset)A"
         }
         frame += "\r\u{001B}[J"
-        let dock = renderDockFrame(cols: cols)
+        let dock = renderDockFrame(cols: cols, rows: rows)
         frame += dock.content
         frame += "\u{001B}[?2026l"
         InteractivePrompt.writeFD(fd, frame)
@@ -1992,6 +2587,35 @@ final class LiveTurnComposer {
         }
     }
 
+    private func renderStyledBoxRow(
+        boxWidth: Int,
+        isFirstLine: Bool,
+        row: VoiceBoxRow
+    ) -> String {
+        let trailing = String(repeating: " ", count: max(0, boxWidth - 3 - row.plainWidth))
+        switch theme {
+        case .light:
+            let bg = ANSI.bgCode(243, 244, 246)
+            let pad = "\u{001B}[\(bg)m"
+            let chevron = isFirstLine
+                ? "\u{001B}[1;\(ANSI.fgCode(31, 41, 55));\(bg)m›"
+                : "\(pad) "
+            return "\(pad) \(chevron)\(pad) \(row.styledContent)\(pad)\(trailing)\u{001B}[0m"
+
+        case .dark:
+            let bg = ANSI.bgCode(36, 40, 50)
+            let pad = "\u{001B}[\(bg)m"
+            let chevron = isFirstLine
+                ? "\u{001B}[1;\(ANSI.fgCode(245, 132, 58));\(bg)m›"
+                : "\(pad) "
+            return "\(pad) \(chevron)\(pad) \(row.styledContent)\(pad)\(trailing)\u{001B}[0m"
+
+        case .unknown:
+            let prefix = isFirstLine ? " \(ANSI.boldCyan("›")) " : "   "
+            return prefix + row.styledContent
+        }
+    }
+
     private func renderBoxPaddingRow(boxWidth: Int) -> String {
         switch theme {
         case .light:
@@ -2003,11 +2627,12 @@ final class LiveTurnComposer {
         }
     }
 
-    private func renderDockFrame(cols: Int) -> (content: String, cursorRowOffset: Int) {
+    private func renderDockFrame(cols: Int, rows: Int) -> (content: String, cursorRowOffset: Int) {
         let boxWidth = max(24, cols - 1)
         let innerCols = max(10, boxWidth - 4)
         let layout = layoutInputRows(innerCols: innerCols)
-        let queued = queuedPreviewsProvider()
+        let voiceActive = voiceController?.isActive == true
+        let voiceBoxRows = voiceController?.renderBoxRows(innerCols: innerCols, theme: theme)
 
         var renderedRows: [String] = []
         renderedRows.append("")
@@ -2020,34 +2645,31 @@ final class LiveTurnComposer {
         )
         renderedRows.append("  \(spinner) \(ANSI.dim(activityText))")
 
-        // Queued follow-up messages preview
-        if !queued.isEmpty {
-            let maxShown = 3
-            for (idx, item) in queued.prefix(maxShown).enumerated() {
-                let prefixText = idx == 0 ? "  ↳ Queued (\(queued.count)): " : "               "
-                let prefixCols = ANSI.displayWidth(prefixText)
-                let clipped = TerminalRenderer.truncateDisplayWidth(item, maxWidth: max(8, boxWidth - prefixCols))
-                if idx == 0 {
-                    renderedRows.append("  \(ANSI.yellow("↳")) \(ANSI.dim("Queued (\(queued.count)):")) \(clipped)")
-                } else {
-                    renderedRows.append("\(String(repeating: " ", count: prefixCols))\(ANSI.dim(clipped))")
-                }
-            }
-            if queued.count > maxShown {
-                renderedRows.append("  \(ANSI.dim("  … +\(queued.count - maxShown) more queued"))")
-            }
-        }
-
         let boxTopRowIndex = renderedRows.count
         renderedRows.append(renderBoxPaddingRow(boxWidth: boxWidth))
         if chars.isEmpty {
-            let clippedPlaceholder = TerminalRenderer.truncateDisplayWidth(placeholder, maxWidth: innerCols)
-            renderedRows.append(renderBoxRow(
-                boxWidth: boxWidth,
-                isFirstLine: true,
-                content: clippedPlaceholder,
-                isPlaceholder: true
-            ))
+            if let voiceBoxRows, !voiceBoxRows.isEmpty {
+                for (idx, voiceRow) in voiceBoxRows.enumerated() {
+                    renderedRows.append(renderStyledBoxRow(
+                        boxWidth: boxWidth,
+                        isFirstLine: idx == 0,
+                        row: voiceRow
+                    ))
+                }
+            } else {
+                let voiceHintSuffix = voiceMode == .hold ? "(Hold Fn to speak)" : "(Press Fn to speak)"
+                let voiceHintPlaceholder = "\(placeholder) \(voiceHintSuffix)"
+                let effectivePlaceholder = (voiceController != nil && ANSI.displayWidth(voiceHintPlaceholder) <= innerCols)
+                    ? voiceHintPlaceholder
+                    : placeholder
+                let clippedPlaceholder = TerminalRenderer.truncateDisplayWidth(effectivePlaceholder, maxWidth: innerCols)
+                renderedRows.append(renderBoxRow(
+                    boxWidth: boxWidth,
+                    isFirstLine: true,
+                    content: clippedPlaceholder,
+                    isPlaceholder: true
+                ))
+            }
         } else {
             for (rowIdx, rowText) in layout.rows.enumerated() {
                 renderedRows.append(renderBoxRow(
@@ -2057,27 +2679,46 @@ final class LiveTurnComposer {
                     isPlaceholder: false
                 ))
             }
+            if let voiceBoxRows, !voiceBoxRows.isEmpty {
+                for voiceRow in voiceBoxRows {
+                    renderedRows.append(renderStyledBoxRow(
+                        boxWidth: boxWidth,
+                        isFirstLine: false,
+                        row: voiceRow
+                    ))
+                }
+            }
         }
         renderedRows.append(renderBoxPaddingRow(boxWidth: boxWidth))
 
-        // Footer row: left action hint + right-aligned status line
-        let leftHintPlain = queued.isEmpty
-            ? " Ctrl+C stop · Enter queue"
-            : " Ctrl+C stop · Enter queue · ↑ edit queue"
-        let leftHintWidth = ANSI.displayWidth(leftHintPlain)
-        let currentStatus = statusLineProvider()
-        if !currentStatus.isEmpty {
-            let truncatedStatus = InteractivePrompt.truncateToDisplayWidth(currentStatus, maxWidth: boxWidth)
-            let statusWidth = ANSI.displayWidth(truncatedStatus)
-            if leftHintWidth + 2 + statusWidth <= boxWidth {
-                let gap = String(repeating: " ", count: boxWidth - leftHintWidth - statusWidth)
-                renderedRows.append("\(ANSI.dim(leftHintPlain))\(gap)\(truncatedStatus)")
-            } else {
-                let pad = String(repeating: " ", count: max(0, boxWidth - statusWidth))
-                renderedRows.append("\(pad)\(truncatedStatus)")
-            }
+        // Live inline popup OR footer row (never replaced by voice state)
+        if !voiceActive, let popup = activePopup {
+            let overhead = renderedRows.count + 2
+            let maxVisible = max(1, min(8, rows - overhead - 1))
+            renderedRows.append(contentsOf: InteractivePrompt.renderPopupRows(
+                popup: popup,
+                selected: popupSelected,
+                scrollOffset: &popupScrollOffset,
+                boxWidth: boxWidth,
+                maxVisible: maxVisible
+            ))
         } else {
-            renderedRows.append(ANSI.dim(TerminalRenderer.truncateDisplayWidth(leftHintPlain, maxWidth: boxWidth)))
+            let leftHintPlain = " Ctrl+C stop · Enter steer · / commands"
+            let leftHintWidth = ANSI.displayWidth(leftHintPlain)
+            let currentStatus = statusLineProvider()
+            if !currentStatus.isEmpty {
+                let truncatedStatus = InteractivePrompt.truncateToDisplayWidth(currentStatus, maxWidth: boxWidth)
+                let statusWidth = ANSI.displayWidth(truncatedStatus)
+                if leftHintWidth + 2 + statusWidth <= boxWidth {
+                    let gap = String(repeating: " ", count: boxWidth - leftHintWidth - statusWidth)
+                    renderedRows.append("\(ANSI.dim(leftHintPlain))\(gap)\(truncatedStatus)")
+                } else {
+                    let pad = String(repeating: " ", count: max(0, boxWidth - statusWidth))
+                    renderedRows.append("\(pad)\(truncatedStatus)")
+                }
+            } else {
+                renderedRows.append(ANSI.dim(TerminalRenderer.truncateDisplayWidth(leftHintPlain, maxWidth: boxWidth)))
+            }
         }
 
         var content = renderedRows.joined(separator: "\n")
@@ -2092,6 +2733,7 @@ final class LiveTurnComposer {
         if targetCol > 0 {
             content += "\u{001B}[\(targetCol)C"
         }
+        content += voiceActive ? "\u{001B}[?25l" : "\u{001B}[?25h"
         return (content, targetRow)
     }
 }

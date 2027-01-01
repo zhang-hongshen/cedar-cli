@@ -57,6 +57,49 @@ enum PermissionLevel: String, CaseIterable {
     }
 }
 
+enum VoiceInputMode: String, CaseIterable {
+    case hold = "hold"
+    case toggle = "toggle"
+
+    init?(argument: String) {
+        switch argument.lowercased() {
+        case "hold", "push", "push-to-talk", "ptt":
+            self = .hold
+        case "toggle", "tap", "press":
+            self = .toggle
+        default:
+            return nil
+        }
+    }
+
+    var label: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .hold: "Hold to talk"
+        case .toggle: "Press to toggle"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .hold: "Hold Fn to record, release to transcribe"
+        case .toggle: "Press Fn to start recording, press Fn again to stop"
+        }
+    }
+
+    var shortHint: String {
+        switch self {
+        case .hold: "hold Fn"
+        case .toggle: "press Fn"
+        }
+    }
+
+    var toggled: VoiceInputMode {
+        self == .hold ? .toggle : .hold
+    }
+}
+
 enum StatusLineItem: String, CaseIterable {
     case currentDir = "current-dir"
     case permission = "permission"
@@ -65,7 +108,17 @@ enum StatusLineItem: String, CaseIterable {
     case gitBranch = "git-branch"
     case contextRemaining = "context-remaining"
     case contextWindow = "context-window"
-    case threadName = "thread-name"
+    case threadName = "conversation-name"
+
+    init?(persistedOrToken value: String) {
+        if let exact = Self(rawValue: value) {
+            self = exact
+        } else if value == "thread-name" {
+            self = .threadName
+        } else {
+            return nil
+        }
+    }
 
     static let defaultItems: [StatusLineItem] = [
         .currentDir,
@@ -85,7 +138,7 @@ enum StatusLineItem: String, CaseIterable {
         case .contextRemaining: "Remaining context window percentage"
         case .contextUsed: "Used context window percentage"
         case .contextWindow: "Model context window size"
-        case .threadName: "Current thread title or ID"
+        case .threadName: "Current conversation title or ID"
         }
     }
 }
@@ -117,7 +170,7 @@ enum CLIError: LocalizedError {
             let list = available.map { "  - \($0)" }.joined(separator: "\n")
             return "Model '\(query)' not found.\nInstalled models:\n\(list)"
         case .threadNotFound(let query):
-            return "No thread matching '\(query)'."
+            return "No conversation matching '\(query)'."
         case .invalidDirectory(let path):
             return "Directory does not exist: \(path)"
         }
@@ -126,25 +179,29 @@ enum CLIError: LocalizedError {
 
 @MainActor
 enum CLIRuntime {
+    static let dataDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appending(path: ".modelcraft", directoryHint: .isDirectory)
+
     private static let defaultModelKey = "cliDefaultModelID"
     private static let statusLineItemsKey = "cliStatusLineItems"
+    private static let voiceInputModeKey = "cliVoiceInputMode"
     private static var bootstrapped = false
 
     static func bootstrap(storeURL: URL? = nil) throws {
         guard !bootstrapped else { return }
         bootstrapped = true
 
-        if let storeURL {
-            ModelContainer.configureShared(url: storeURL)
-        } else {
-            ModelContainer.configureShared(isStoredInMemoryOnly: false)
-        }
+        ModelContainer.configureShared(
+            storageDirectory: dataDirectory,
+            url: storeURL,
+            isStoredInMemoryOnly: false
+        )
 
         URL.moveLegacyAppSupportDirectory()
         Thread.linkLegacyMessages()
-        try? Message.recoverInterruptedGenerationGroups()
         try? Ticket.recoverInterrupted()
         SkillManager.shared.loadSkills()
+        CLIMCPConfig.reload()
     }
 
     static var defaultModelID: String? {
@@ -163,7 +220,7 @@ enum CLIRuntime {
             guard let raw = UserDefaults.modelCraft.stringArray(forKey: statusLineItemsKey) else {
                 return StatusLineItem.defaultItems
             }
-            return raw.compactMap(StatusLineItem.init(rawValue:))
+            return raw.compactMap(StatusLineItem.init(persistedOrToken:))
         }
         set {
             UserDefaults.modelCraft.set(newValue.map(\.rawValue), forKey: statusLineItemsKey)
@@ -172,6 +229,19 @@ enum CLIRuntime {
 
     static func resetStatusLineItems() {
         UserDefaults.modelCraft.removeObject(forKey: statusLineItemsKey)
+    }
+
+    static var voiceInputMode: VoiceInputMode {
+        get {
+            guard let raw = UserDefaults.modelCraft.string(forKey: voiceInputModeKey),
+                  let mode = VoiceInputMode(rawValue: raw) else {
+                return .hold
+            }
+            return mode
+        }
+        set {
+            UserDefaults.modelCraft.set(newValue.rawValue, forKey: voiceInputModeKey)
+        }
     }
 
     static func loadModelStore() async -> LocalModelStore {
@@ -287,23 +357,49 @@ enum CLIRuntime {
     }
 
     static func gitBranch(in directory: URL) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["rev-parse", "--abbrev-ref", "HEAD"]
-        process.currentDirectoryURL = directory
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let branch = String(decoding: data, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return branch.isEmpty ? nil : branch
-        } catch {
-            return nil
+        let fm = FileManager.default
+        var current = directory.standardizedFileURL
+        while true {
+            let dotGit = current.appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dotGit.path, isDirectory: &isDir) {
+                let gitDir: URL
+                if isDir.boolValue {
+                    gitDir = dotGit
+                } else if let content = try? String(contentsOf: dotGit, encoding: .utf8) {
+                    let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("gitdir:") else { return nil }
+                    let rawPath = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+                    if rawPath.hasPrefix("/") {
+                        gitDir = URL(fileURLWithPath: rawPath).standardizedFileURL
+                    } else {
+                        gitDir = URL(fileURLWithPath: rawPath, relativeTo: current).standardizedFileURL
+                    }
+                } else {
+                    return nil
+                }
+
+                let headURL = gitDir.appendingPathComponent("HEAD")
+                guard let head = try? String(contentsOf: headURL, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !head.isEmpty else {
+                    return nil
+                }
+                if head.hasPrefix("ref: refs/heads/") {
+                    return String(head.dropFirst("ref: refs/heads/".count))
+                }
+                if head.hasPrefix("ref: ") {
+                    let ref = String(head.dropFirst("ref: ".count))
+                    return ref.split(separator: "/").last.map(String.init) ?? ref
+                }
+                return "HEAD"
+            }
+
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return nil
+            }
+            current = parent
         }
     }
 
@@ -478,7 +574,7 @@ enum CLIRuntime {
         return try await operation()
     }
 
-    static func runInterruptible<T>(
+    static func runInterruptible<T: Sendable>(
         onInterrupt: (@MainActor () -> Void)? = nil,
         operation: @escaping @MainActor () async throws -> T
     ) async throws -> T {

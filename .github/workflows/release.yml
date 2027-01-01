@@ -116,7 +116,7 @@ jobs:
         run: |
           python3 -c '
           import os, re
-          path = "Sources/ModelCraftCLI/ModelCraftCLI.swift"
+          path = "Sources/CedarCLI/CedarCLI.swift"
           version = os.environ["VERSION"]
           with open(path) as f:
               text = f.read()
@@ -133,12 +133,12 @@ jobs:
           SCHEMES=$(xcodebuild -list | awk '/Schemes:/{flag=1;next} flag && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print}')
           echo "Available schemes:"
           echo "$SCHEMES"
-          if echo "$SCHEMES" | grep -qx "modelcraft"; then
-            SCHEME="modelcraft"
-          elif echo "$SCHEMES" | grep -qx "modelcraft-cli"; then
-            SCHEME="modelcraft-cli"
+          if echo "$SCHEMES" | grep -qx "cedar"; then
+            SCHEME="cedar"
+          elif echo "$SCHEMES" | grep -qx "cedar-cli"; then
+            SCHEME="cedar-cli"
           else
-            echo "::error::Could not find modelcraft or modelcraft-cli scheme"
+            echo "::error::Could not find cedar or cedar-cli scheme"
             exit 1
           fi
           echo "Building scheme: $SCHEME"
@@ -162,12 +162,12 @@ jobs:
       - name: Package archive
         run: |
           PRODUCTS_DIR="build/DerivedData/Build/Products/Release"
-          if [ ! -x "$PRODUCTS_DIR/modelcraft" ]; then
-            echo "::error::Built binary not found at $PRODUCTS_DIR/modelcraft"
+          if [ ! -x "$PRODUCTS_DIR/cedar" ]; then
+            echo "::error::Built binary not found at $PRODUCTS_DIR/cedar"
             ls -la "$PRODUCTS_DIR"
             exit 1
           fi
-          BUILT_VERSION=$("$PRODUCTS_DIR/modelcraft" --version)
+          BUILT_VERSION=$("$PRODUCTS_DIR/cedar" --version)
           echo "Built CLI version: $BUILT_VERSION"
           if [ "$BUILT_VERSION" != "$VERSION" ]; then
             echo "::error::CLI version ($BUILT_VERSION) does not match tag version ($VERSION)"
@@ -175,21 +175,22 @@ jobs:
           fi
           STAGE="build/stage"
           mkdir -p "$STAGE"
-          cp -R "$PRODUCTS_DIR/modelcraft" "$STAGE/"
-          ln -s modelcraft "$STAGE/mc"
+          cp -R "$PRODUCTS_DIR/cedar" "$STAGE/"
+          ln -s cedar "$STAGE/mc"
+          ln -s cedar "$STAGE/modelcraft"
           shopt -s nullglob
           for bundle in "$PRODUCTS_DIR"/*.bundle; do
             cp -R "$bundle" "$STAGE/"
           done
           ls -la "$STAGE"
-          ARCHIVE="modelcraft_${VERSION}_macos_arm64.tar.gz"
+          ARCHIVE="cedar_${VERSION}_macos_arm64.tar.gz"
           tar -czf "$ARCHIVE" -C "$STAGE" .
 
       - name: Upload archive
         uses: actions/upload-artifact@v7
         with:
           name: archive
-          path: modelcraft_${{ needs.prepare.outputs.version }}_macos_arm64.tar.gz
+          path: cedar_${{ needs.prepare.outputs.version }}_macos_arm64.tar.gz
 
   release:
     name: Publish release
@@ -216,4 +217,4 @@ jobs:
           flags=(--verify-tag)
           [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
           [[ "$LATEST" == "true" ]] || flags+=(--latest=false)
-          gh release create --repo "$GITHUB_REPOSITORY" "$TAG" "modelcraft_${VERSION}_macos_arm64.tar.gz" "${flags[@]}" --title "$VERSION" --notes-file notes.md
+          gh release create --repo "$GITHUB_REPOSITORY" "$TAG" "cedar_${VERSION}_macos_arm64.tar.gz" "${flags[@]}" --title "$VERSION" --notes-file notes.md

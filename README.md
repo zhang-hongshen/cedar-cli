@@ -1,10 +1,10 @@
-# ModelCraft CLI
+# Cedar CLI
 
-**ModelCraft CLI (`modelcraft`, shortcut `mc`) is a local-first AI coding assistant that runs directly in your terminal.**
+**Cedar CLI (`cedar`, shortcut `mc`, legacy alias `modelcraft`) is a local-first AI coding assistant that runs directly in your terminal.**
 
-Run local models on Apple silicon with file patching, sandboxed shell commands, project search, skills, MCP connectors, and persistent threads—no cloud API keys required.
+Run local models on Apple silicon with file patching, sandboxed shell commands, project search, skills, MCP servers, and persistent conversations—no cloud API keys required.
 
-> Looking for a desktop interface? ModelCraft CLI shares local models, conversation threads, projects, memory notes, and skills with the [ModelCraft](https://github.com/zhang-hongshen/ModelCraft) macOS app.
+> Looking for a desktop interface? Cedar CLI shares local models and skills with the [Cedar](https://github.com/zhang-hongshen/ModelCraft) macOS app, while storing its own session data and MCP server configuration in `~/.modelcraft`.
 
 ---
 
@@ -22,18 +22,19 @@ Run local models on Apple silicon with file patching, sandboxed shell commands, 
 
 2. **Download from GitHub Releases**
 
-   Download the latest `modelcraft_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `modelcraft` alongside its `*.bundle` directories, and link `modelcraft` and `mc` into your `PATH`:
+   Download the latest `cedar_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `cedar` alongside its `*.bundle` directories, and link `cedar` and `mc` into your `PATH`:
 
    ```bash
    mkdir -p ~/.local/lib/modelcraft ~/.local/bin
-   tar -xzf modelcraft_*_macos_arm64.tar.gz -C ~/.local/lib/modelcraft
-   ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/modelcraft
-   ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/mc
+   tar -xzf cedar_*_macos_arm64.tar.gz -C ~/.local/lib/modelcraft
+   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/cedar
+   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/modelcraft
+   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/mc
    ```
 
 ## Usage
 
-Open your repository and start an interactive session with `modelcraft` (or `mc`):
+Open your repository and start an interactive session with `cedar` (or `mc`):
 
 ```bash
 cd /path/to/your-project
@@ -67,9 +68,10 @@ mc "Inspect this repository and explain its architecture"
 
 ## Interactive workflow
 
-- **Streaming, persistent composer & message queue**: streams replies and tool progress above a live composer box—type follow-up prompts while the assistant is responding and press `Enter` to queue them (press `↑` on an empty prompt to edit the last queued message).
+- **Steer a reply in progress** — Press `Enter` to add context or correct the direction while the assistant works. It keeps the output so far and lets a running tool finish before using your update.
 - **Interactive approvals & prompts**: review tool calls (`y` allow once, `a` always allow, `n` deny) and answer structured `request_user_input` prompts directly in the terminal.
 - **Skills (`$<skill>`)**: invoke a skill inline in any prompt with `$<skill-name>` (for example `$review check the diff`). Run `/skills` to see discovered skills.
+- **Voice input (`Fn`, switch mode with `/voice`)**: dictate directly into the composer using local on-device speech recognition with a live waveform inside the input box—in `hold` mode (default), hold `Fn` to record and release to transcribe; in `toggle` mode, press `Fn` once to start and press `Fn` again to stop (press `Esc` to cancel). Run `/voice` (`/voice hold`, `/voice toggle`) to switch modes.
 - **Clipboard paste (`Ctrl+V`)**: paste screenshots, images, videos, audio, or PDFs directly from the macOS clipboard into the composer—they appear as inline tokens such as `[IMAGE #1]` or `[PDF #1]` and are attached when you send the message.
 - **Shell escape (`!<command>`)**: prefix any line with `!` (for example `!git status`) to run a local shell command immediately in the working directory.
 - **Multi-line input**: wrap blocks in `"""` on their own lines, or end a line with `\` to continue on the next line.
@@ -80,7 +82,7 @@ mc "Inspect this repository and explain its architecture"
 
 ## Permission levels
 
-Use `/permission` (or press `Shift+Tab` in the composer) to change the permission level for the current session. CLI permission changes never overwrite ModelCraft desktop settings.
+Use `/permission` (or press `Shift+Tab` in the composer) to change the permission level for the current session. CLI permission changes never overwrite Cedar desktop settings.
 
 | Level | Description |
 | --- | --- |
@@ -103,7 +105,7 @@ Available items:
 - `git-branch` — current Git branch
 - `context-remaining` — remaining context window percentage
 - `context-window` — model context window size
-- `thread-name` — current thread title or short ID
+- `conversation-name` — current conversation title or short ID
 
 You can also pass items directly (`/statusline current-dir permission model context-used`) or reset with `/statusline reset`.
 
@@ -113,16 +115,18 @@ You can also pass items directly (`/statusline current-dir permission model cont
 
 | Command | Description |
 | --- | --- |
-| `/resume [id]` | Resume a saved thread in the current project |
-| `/delete` | Delete the current thread and start a fresh one |
+| `/resume [id]` | Resume a saved conversation in the current project |
+| `/delete` | Delete the current conversation and start a fresh one |
 | `/rewind [turn]` | Interactively choose a conversation turn to rewind to (or pass a turn number) |
-| `/new` | Clear the terminal and start a fresh thread |
+| `/new` | Clear the terminal and start a fresh conversation |
 | `/compact` | Compact conversation context |
 | `/model [query]` | Switch installed local model, or run `/model search <q>`, `/model pull <id>`, `/model remove [query]` (`/model rm`) |
 | `/dir [path\|rm]` | Browse, search, add, or remove (`/dir rm`) extra writable working directories (alias `/add-dir`) |
 | `/permission [level]` | Choose or set permission level (`ask`, `auto`, `full-access`) |
 | `/statusline` | Configure footer status line items and order |
+| `/voice [hold\|toggle]` | Switch `Fn` voice input between hold-to-talk and press-to-toggle |
 | `/skills` | List discovered skills (invoke inline with `$<skill-name>`) |
+| `/mcp [refresh [id]]` | List or refresh MCP servers configured in `~/.modelcraft/mcp.json` |
 | `/tasks` | Show tasks/tickets in the current project |
 | `/diff` | Show `git status -s` and `git diff --stat` in the working directory |
 | `/help`, `/?` | Show available commands |

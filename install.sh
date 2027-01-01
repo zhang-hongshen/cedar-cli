@@ -21,16 +21,16 @@ need_cmd() {
 
 check_platform() {
   os="$(uname -s)"
-  [ "$os" = "Darwin" ] || fail "ModelCraft CLI requires macOS (detected: $os)."
+  [ "$os" = "Darwin" ] || fail "Cedar CLI requires macOS (detected: $os)."
 
   arch="$(uname -m)"
-  [ "$arch" = "arm64" ] || fail "ModelCraft CLI requires Apple silicon (arm64; detected: $arch)."
+  [ "$arch" = "arm64" ] || fail "Cedar CLI requires Apple silicon (arm64; detected: $arch)."
 
   if command -v sw_vers >/dev/null 2>&1; then
     macos_version="$(sw_vers -productVersion)"
     macos_major="${macos_version%%.*}"
     if [ -n "$macos_major" ] && [ "$macos_major" -lt 15 ] 2>/dev/null; then
-      fail "ModelCraft CLI requires macOS 15 or later (detected: $macos_version)."
+      fail "Cedar CLI requires macOS 15 or later (detected: $macos_version)."
     fi
   fi
 }
@@ -61,26 +61,40 @@ main() {
 
   tag="$(resolve_tag)"
   version="${tag#v}"
-  archive="modelcraft_${version}_macos_arm64.tar.gz"
+  archive="cedar_${version}_macos_arm64.tar.gz"
   url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
 
   tmp_dir="$(mktemp -d)"
   stage_dir=""
   trap 'rm -rf "$tmp_dir" "${stage_dir:-}"' EXIT INT TERM
 
-  info "Downloading ModelCraft CLI ${version}..."
+  info "Downloading Cedar CLI ${version}..."
   if ! curl -fsSL --progress-bar "$url" -o "$tmp_dir/$archive"; then
-    fail "Failed to download ${url}"
+    archive="modelcraft_${version}_macos_arm64.tar.gz"
+    url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
+    curl -fsSL --progress-bar "$url" -o "$tmp_dir/$archive" || fail "Failed to download $url"
   fi
 
   extract_dir="$tmp_dir/extract"
   mkdir -p "$extract_dir"
   tar -xzf "$tmp_dir/$archive" -C "$extract_dir"
 
-  [ -f "$extract_dir/modelcraft" ] || fail "Archive did not contain expected 'modelcraft' binary."
-  chmod +x "$extract_dir/modelcraft"
+  if [ ! -f "$extract_dir/cedar" ] && [ -f "$extract_dir/modelcraft" ]; then
+    mv "$extract_dir/modelcraft" "$extract_dir/cedar"
+  fi
+  [ -f "$extract_dir/cedar" ] || fail "Archive did not contain expected 'cedar' binary."
+  chmod +x "$extract_dir/cedar"
 
   mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
+  for command in cedar modelcraft mc; do
+    dest="$BIN_DIR/$command"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      case "$(readlink "$dest" 2>/dev/null || true)" in
+        "$INSTALL_DIR/cedar"|"$INSTALL_DIR/modelcraft") ;;
+        *) fail "Another command already exists at $dest. Choose a different MODELCRAFT_BIN_DIR." ;;
+      esac
+    fi
+  done
   stage_dir="${INSTALL_DIR}.tmp.$$"
   rm -rf "$stage_dir"
   mv "$extract_dir" "$stage_dir"
@@ -91,16 +105,17 @@ main() {
     xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
   fi
 
-  ln -sf "$INSTALL_DIR/modelcraft" "$BIN_DIR/modelcraft"
-  ln -sf "$INSTALL_DIR/modelcraft" "$BIN_DIR/mc"
+  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/cedar"
+  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/modelcraft"
+  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/mc"
 
   info ""
-  info "Installed ModelCraft CLI ${version} to ${INSTALL_DIR}"
-  info "Linked: ${BIN_DIR}/modelcraft and ${BIN_DIR}/mc"
+  info "Installed Cedar CLI ${version} to ${INSTALL_DIR}"
+  info "Linked: ${BIN_DIR}/cedar, ${BIN_DIR}/modelcraft and ${BIN_DIR}/mc"
 
   case ":${PATH:-}:" in
     *":${BIN_DIR}:"*)
-      info "Run 'mc' or 'modelcraft' to start."
+      info "Run 'cedar' or 'mc' to start."
       ;;
     *)
       shell_rc="$HOME/.zshrc"

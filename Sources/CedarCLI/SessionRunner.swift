@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ModelCraftKit
 import class ModelCraftKit.Message
@@ -12,8 +13,11 @@ final class SessionRunner {
     private var thread: Thread?
     private let workingDirectory: URL
     private let executor: TurnExecutor
+    private let sttService = STTService()
     private var inputHistory: [String] = []
     private var statusLineItems: [StatusLineItem]
+    private var voiceInputMode: VoiceInputMode
+    private var lastOperationNoticePlain: String?
     private var pendingDraft: (text: String, attachments: [PastedAttachment])?
 
     init(
@@ -30,42 +34,70 @@ final class SessionRunner {
         self.thread = thread
         self.workingDirectory = workingDirectory
         self.statusLineItems = CLIRuntime.statusLineItems
+        self.voiceInputMode = CLIRuntime.voiceInputMode
         self.executor = TurnExecutor(
             permissionLevel: permissionLevel,
             workingDirectory: workingDirectory
         )
+        ToolDefinition.register(
+            SettingsTools.allTools(session: self),
+            ModelTools.allTools(session: self)
+        )
+    }
+
+    var toolModelStore: LocalModelStore { modelStore }
+    var toolActiveModel: LocalModel? { model }
+    var toolStatusLineItems: [StatusLineItem] { statusLineItems }
+    var toolVoiceInputMode: VoiceInputMode { voiceInputMode }
+    var toolPermissionLevel: PermissionLevel { executor.permissionLevel }
+    var toolWorkingDirectory: URL { workingDirectory }
+    var toolAdditionalWorkingDirectories: [URL] { executor.additionalWorkingDirectories }
+
+    func applyStatusLineItems(_ items: [StatusLineItem]) {
+        statusLineItems = items
+    }
+
+    func applyVoiceInputMode(_ mode: VoiceInputMode) {
+        voiceInputMode = mode
+    }
+
+    func applyActiveModel(_ newModel: LocalModel) {
+        model = newModel
     }
 
     func run(initialPrompt: String? = nil) async {
+        await CLIMCPConfig.syncUncached()
+        await runLoop(initialPrompt: initialPrompt)
+        sttService.cancel()
+        await sttService.unload()
+    }
+
+    private func runLoop(initialPrompt: String? = nil) async {
         let branch = CLIRuntime.gitBranch(in: workingDirectory)
         TerminalRenderer.printBanner(
-            version: ModelCraftCLI.configuration.version,
+            version: CedarCLI.configuration.version,
             model: model,
             directory: workingDirectory,
             branch: branch
         )
 
         if let initialPrompt, !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await handleUserMessage(initialPrompt, attachments: [])
+            let shouldExit = await handleUserMessage(initialPrompt, attachments: [])
+            if shouldExit { return }
         }
 
         while true {
             guard let composed = await readComposerInput() else {
-                print("\n\(ANSI.dim("Goodbye."))")
                 return
             }
 
             let trimmed = composed.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
 
-            if inputHistory.last != trimmed {
-                inputHistory.append(trimmed)
-                if inputHistory.count > 200 {
-                    inputHistory.removeFirst()
-                }
-            }
+            recordHistory(trimmed)
 
             if trimmed == "?" {
+                lastOperationNoticePlain = nil
                 printHelp()
                 continue
             }
@@ -75,6 +107,8 @@ final class SessionRunner {
                 if shouldExit { return }
                 continue
             }
+
+            lastOperationNoticePlain = nil
 
             if trimmed.hasPrefix("!") {
                 let shellCommand = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
@@ -86,8 +120,75 @@ final class SessionRunner {
             }
 
             print(" \(ANSI.rgb("›", 235, 72, 42, bold: true)) \(ANSI.bold(trimmed))")
-            await handleUserMessage(trimmed, attachments: composed.attachments.map(\.url))
+            let shouldExit = await handleUserMessage(trimmed, attachments: composed.attachments.map(\.url))
+            if shouldExit { return }
         }
+    }
+
+    private func recordHistory(_ entry: String) {
+        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, inputHistory.last != trimmed else { return }
+        inputHistory.append(trimmed)
+        if inputHistory.count > 200 {
+            inputHistory.removeFirst()
+        }
+    }
+
+    private func emit(_ text: String, dock: LiveTurnComposer? = nil) {
+        if let dock {
+            dock.insertNotice(text)
+        } else {
+            lastOperationNoticePlain = nil
+            if let data = text.data(using: .utf8) {
+                FileHandle.standardOutput.write(data)
+            }
+        }
+    }
+
+    /// Displays a single latest operation result right above the composer, replacing any
+    /// immediately preceding operation notice so consecutive commands never stack duplicates.
+    private func emitOperationNotice(
+        _ styled: String,
+        isError: Bool = false,
+        dock: LiveTurnComposer? = nil
+    ) {
+        let normalized = styled.trimmingCharacters(in: .newlines)
+        let plain = ANSI.strip(normalized)
+        if let dock {
+            dock.showOperationNotice(plain, isError: isError)
+            return
+        }
+
+        let cols = TerminalRenderer.stdoutWidth()
+        var output = ""
+        if let previous = lastOperationNoticePlain, isatty(STDOUT_FILENO) != 0 {
+            let upRows = Self.visualRowCountForBlock(previous, termCols: cols) + 1
+            output += "\u{001B}[\(upRows)A\r\u{001B}[J"
+        }
+        output += "\(normalized)\n\n"
+        if let data = output.data(using: .utf8) {
+            FileHandle.standardOutput.write(data)
+        }
+        lastOperationNoticePlain = isatty(STDOUT_FILENO) != 0 ? plain : nil
+    }
+
+    private static func visualRowCountForBlock(_ plain: String, termCols: Int) -> Int {
+        let lines = plain.split(separator: "\n", omittingEmptySubsequences: false)
+        var total = 0
+        for line in lines {
+            total += max(1, ANSI.visualRowCount(of: String(line), termCols: termCols))
+        }
+        return max(1, total)
+    }
+
+    private func runInteractiveTTY<T>(
+        dock: LiveTurnComposer?,
+        _ operation: @MainActor () async -> T
+    ) async -> T {
+        if let dock {
+            return await dock.withSuspendedTTY(operation)
+        }
+        return await operation()
     }
 
     private func ensureThread() -> Thread {
@@ -97,14 +198,16 @@ final class SessionRunner {
         return created
     }
 
-    private func currentStatusSnapshot() -> StatusLineSnapshot {
+    private func currentStatusSnapshot(includeGitBranch: Bool = false) -> StatusLineSnapshot {
         StatusLineSnapshot(
             modelID: model?.id,
             contextWindow: model?.contextWindow ?? 0,
             tokenCount: thread?.tokenCount ?? 0,
             permission: executor.permissionLevel,
             directory: workingDirectory,
-            gitBranch: CLIRuntime.gitBranch(in: workingDirectory),
+            gitBranch: (includeGitBranch || statusLineItems.contains(.gitBranch))
+                ? CLIRuntime.gitBranch(in: workingDirectory)
+                : nil,
             threadTitle: thread?.title,
             threadShortID: thread.map { String($0.id.uuidString.prefix(8)).lowercased() } ?? ""
         )
@@ -125,6 +228,8 @@ final class SessionRunner {
             initialText: draft?.text ?? "",
             initialAttachments: draft?.attachments ?? [],
             history: inputHistory,
+            sttService: sttService,
+            voiceMode: voiceInputMode,
             statusLineProvider: { [weak self] in
                 self?.renderCurrentStatusLine() ?? ""
             },
@@ -189,10 +294,11 @@ final class SessionRunner {
         return composed
     }
 
-    private func handleUserMessage(_ rawInput: String, attachments: [URL]) async {
+    /// Returns `true` if the REPL should exit.
+    private func handleUserMessage(_ rawInput: String, attachments: [URL]) async -> Bool {
         guard let activeModel = model else {
             print("\(ANSI.yellow("No local model installed.")) Run \(ANSI.bold("/model search <query>")) and \(ANSI.bold("/model pull <org/model-id>")) first.\n")
-            return
+            return false
         }
 
         let (finalPrompt, activatedSkills) = CLIRuntime.resolveSkillMentions(from: rawInput)
@@ -203,25 +309,182 @@ final class SessionRunner {
 
         do {
             let activeThread = ensureThread()
-            let leftoverDraft = try await executor.execute(
+            var cachedProjectThreads: [Thread]? = nil
+            let outcome = try await executor.execute(
                 model: activeModel,
                 thread: activeThread,
                 prompt: finalPrompt,
                 attachments: attachments,
+                sttService: sttService,
+                voiceMode: voiceInputMode,
+                modelProvider: { [weak self] in self?.model },
                 statusLineProvider: { [weak self] in
                     self?.renderCurrentStatusLine() ?? ""
+                },
+                popupProvider: { [weak self] text, cursor in
+                    guard let self else { return nil }
+                    return self.buildComposerPopup(
+                        text: text,
+                        cursor: cursor,
+                        cachedThreads: &cachedProjectThreads
+                    )
                 },
                 onCyclePermission: { [weak self] in
                     guard let self else { return }
                     self.executor.permissionLevel = self.executor.permissionLevel.next
+                },
+                onRecordHistory: { [weak self] text in
+                    self?.recordHistory(text)
+                },
+                onLiveCommand: { [weak self] command, dock in
+                    guard let self else { return .handled }
+                    return await self.handleLiveCommand(command, dock: dock)
                 }
             )
-            if !leftoverDraft.text.isEmpty || !leftoverDraft.attachments.isEmpty {
-                pendingDraft = leftoverDraft
+            if !outcome.leftoverDraft.text.isEmpty || !outcome.leftoverDraft.attachments.isEmpty {
+                pendingDraft = outcome.leftoverDraft
             }
             print("")
+            for pendingCommand in outcome.pendingCommands {
+                let shouldExit = await handleSlashCommand(pendingCommand)
+                if shouldExit { return true }
+            }
+            return false
         } catch {
             print("\n\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            return false
+        }
+    }
+
+    private func handleLiveCommand(_ raw: String, dock: LiveTurnComposer) async -> LiveCommandAction {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "?" {
+            printHelp(dock: dock)
+            return .handled
+        }
+        if trimmed.hasPrefix("!") {
+            let shellCommand = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            if !shellCommand.isEmpty {
+                dock.insertNotice(" \(ANSI.rgb("›", 235, 72, 42, bold: true)) \(ANSI.dim(trimmed))\n")
+                await runCapturedShellCommand(shellCommand, dock: dock)
+            }
+            return .handled
+        }
+
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        let command = String(parts[0]).lowercased()
+        let argument = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+
+        switch command {
+        case "/exit", "/quit", "/q", "/new", "/delete", "/resume", "/rewind":
+            return .interruptAndRun(trimmed)
+
+        case "/compact":
+            dock.insertNotice("\(ANSI.dim("Queued /compact — will run after this turn finishes."))\n")
+            return .runAfterTurn(trimmed)
+
+        case "/help", "/?":
+            printHelp(dock: dock)
+            return .handled
+
+        case "/skills":
+            printSkills(dock: dock)
+            return .handled
+
+        case "/mcp":
+            await handleMCPCommand(argument, dock: dock)
+            return .handled
+
+        case "/tasks":
+            printTasks(dock: dock)
+            return .handled
+
+        case "/permission", "/permissions":
+            await handlePermissionCommand(argument, dock: dock)
+            return .handled
+
+        case "/dir", "/dirs", "/add-dir":
+            await handleDirCommand(argument, dock: dock)
+            return .handled
+
+        case "/statusline":
+            await handleStatusLineCommand(argument, dock: dock)
+            return .handled
+
+        case "/model", "/models":
+            let subcommand = argument
+                .split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                .first
+                .map { String($0).lowercased() } ?? ""
+            if subcommand == "pull" || subcommand == "rm" || subcommand == "remove" {
+                dock.insertNotice("\(ANSI.dim("Queued \(trimmed) — will run after this turn finishes."))\n")
+                return .runAfterTurn(trimmed)
+            }
+            await handleModelCommand(argument, dock: dock)
+            return .handled
+
+        case "/diff":
+            dock.insertNotice(" \(ANSI.rgb("›", 235, 72, 42, bold: true)) \(ANSI.dim("/diff"))\n")
+            await runCapturedShellCommand("git status -s && echo '' && git diff --stat", dock: dock)
+            return .handled
+
+        case "/voice":
+            handleVoiceCommand(argument, dock: dock)
+            return .handled
+
+        default:
+            emitOperationNotice(
+                "\(ANSI.yellow("Unknown command:")) \(command). Type \(ANSI.bold("/help")) to see available commands.",
+                isError: true,
+                dock: dock
+            )
+            return .handled
+        }
+    }
+
+    private func runCapturedShellCommand(_ command: String, dock: LiveTurnComposer) async {
+        let cwd = workingDirectory
+        let result: (output: String, status: Int32, errorMessage: String?) = await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["sh", "-c", command]
+            process.currentDirectoryURL = cwd
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+
+            return await withTaskCancellationHandler {
+                do {
+                    try process.run()
+                } catch {
+                    return ("", -1, error.localizedDescription)
+                }
+                try? pipe.fileHandleForWriting.close()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (String(decoding: data, as: UTF8.self), process.terminationStatus, nil)
+            } onCancel: {
+                if process.isRunning {
+                    process.terminate()
+                }
+            }
+        }.value
+
+        guard !Task.isCancelled else { return }
+        if let errorMessage = result.errorMessage {
+            dock.insertNotice("\(ANSI.boldRed("Shell error:")) \(errorMessage)\n")
+            return
+        }
+        var block = ""
+        if !result.output.isEmpty {
+            block += result.output
+            if !block.hasSuffix("\n") { block += "\n" }
+        }
+        if result.status != 0 {
+            block += "\(ANSI.yellow("Exited with status \(result.status)"))\n"
+        }
+        if !block.isEmpty {
+            dock.insertNotice(block)
         }
     }
 
@@ -275,7 +538,6 @@ final class SessionRunner {
 
         switch command {
         case "/exit", "/quit", "/q":
-            print(ANSI.dim("Goodbye."))
             return true
 
         case "/help", "/?":
@@ -303,14 +565,16 @@ final class SessionRunner {
             await handleRewindCommand(argument)
 
         case "/compact":
+            lastOperationNoticePlain = nil
             await handleCompactCommand()
 
         case "/new":
+            lastOperationNoticePlain = nil
             thread = nil
             pendingDraft = nil
             TerminalRenderer.clearTerminal()
             TerminalRenderer.printBanner(
-                version: ModelCraftCLI.configuration.version,
+                version: CedarCLI.configuration.version,
                 model: model,
                 directory: workingDirectory,
                 branch: CLIRuntime.gitBranch(in: workingDirectory)
@@ -322,11 +586,21 @@ final class SessionRunner {
         case "/skills":
             printSkills()
 
+        case "/mcp":
+            await handleMCPCommand(argument)
+
         case "/diff":
+            lastOperationNoticePlain = nil
             await runLocalShellCommand("git status -s && echo '' && git diff --stat")
 
+        case "/voice":
+            handleVoiceCommand(argument)
+
         default:
-            print("\(ANSI.yellow("Unknown command:")) \(command). Type \(ANSI.bold("/help")) to see available commands.\n")
+            emitOperationNotice(
+                "\(ANSI.yellow("Unknown command:")) \(command). Type \(ANSI.bold("/help")) to see available commands.",
+                isError: true
+            )
         }
         return false
     }
@@ -340,20 +614,22 @@ final class SessionRunner {
     }
 
     private static let slashCommandCatalog: [SlashCommandSpec] = [
-        SlashCommandSpec(name: "/resume", description: "Resume a saved thread in the current project", expandsInlineList: true),
+        SlashCommandSpec(name: "/resume", description: "Resume a saved conversation in the current project", expandsInlineList: true),
         SlashCommandSpec(name: "/rewind", description: "Choose a conversation turn to rewind to", expandsInlineList: true),
         SlashCommandSpec(name: "/model", description: "Switch local model (or search / pull / remove, rm)", expandsInlineList: true),
         SlashCommandSpec(name: "/dir", description: "Add or remove extra writable working directories (rm)", expandsInlineList: true),
         SlashCommandSpec(name: "/permission", description: "Change permission level (or press Shift+Tab)", expandsInlineList: true),
         SlashCommandSpec(name: "/statusline", description: "Configure footer status line items and order", expandsInlineList: false),
-        SlashCommandSpec(name: "/new", description: "Clear terminal and start a new thread", expandsInlineList: false),
-        SlashCommandSpec(name: "/delete", description: "Delete the current thread and start a fresh one", expandsInlineList: false),
+        SlashCommandSpec(name: "/voice", description: "Switch voice mode (hold to talk / press to toggle)", expandsInlineList: false),
+        SlashCommandSpec(name: "/new", description: "Clear terminal and start a new conversation", expandsInlineList: false),
+        SlashCommandSpec(name: "/delete", description: "Delete the current conversation and start a fresh one", expandsInlineList: false),
         SlashCommandSpec(name: "/compact", description: "Compact conversation context now", expandsInlineList: false),
         SlashCommandSpec(name: "/skills", description: "List discovered skills (invoke inline with $<skill>)", expandsInlineList: false),
+        SlashCommandSpec(name: "/mcp", description: "List or refresh MCP servers from ~/.modelcraft/mcp.json", expandsInlineList: false),
         SlashCommandSpec(name: "/tasks", description: "Show tasks/tickets in this project", expandsInlineList: false),
         SlashCommandSpec(name: "/diff", description: "Show git status and diff summary", expandsInlineList: false),
         SlashCommandSpec(name: "/help", description: "Show commands and shortcuts", expandsInlineList: false),
-        SlashCommandSpec(name: "/exit", description: "Exit ModelCraft CLI", expandsInlineList: false),
+        SlashCommandSpec(name: "/exit", description: "Exit Cedar CLI", expandsInlineList: false),
     ]
 
     private func buildComposerPopup(
@@ -396,6 +672,9 @@ final class SessionRunner {
         case "/permission", "/permissions":
             return buildPermissionPopup(filter: argument)
 
+        case "/voice" where hasSpace:
+            return buildVoiceModePopup(filter: argument)
+
         default:
             break
         }
@@ -409,17 +688,19 @@ final class SessionRunner {
         guard !matches.isEmpty else { return nil }
 
         let items = matches.map { spec in
-            ComposerPopupItem(
+            let detail = spec.name == "/voice"
+                ? "Switch voice mode (\(voiceInputMode.displayName.lowercased()) · Enter for \(voiceInputMode.toggled.label))"
+                : spec.description
+            return ComposerPopupItem(
                 id: spec.name,
                 title: spec.name,
-                detail: spec.description,
+                detail: detail,
                 completionText: spec.name,
                 submitText: spec.expandsInlineList ? nil : spec.name
             )
         }
         return ComposerPopup(
             key: "slash",
-            header: "Slash commands",
             items: items,
             defaultIndex: 0,
             enterSubmits: true
@@ -437,7 +718,7 @@ final class SessionRunner {
                 key: "rewind",
                 header: "Rewind conversation",
                 items: [],
-                emptyMessage: "No user turns to rewind in this thread yet."
+                emptyMessage: "No user turns to rewind in this conversation yet."
             )
         }
 
@@ -504,11 +785,11 @@ final class SessionRunner {
 
         return ComposerPopup(
             key: "resume",
-            header: "Resume thread in \(project.title)",
+            header: "Resume conversation in \(project.title)",
             items: items,
             emptyMessage: needle.isEmpty
-                ? "No saved threads in \(project.title)."
-                : "No matching threads for '\(filter)'.",
+                ? "No saved conversations in \(project.title)."
+                : "No matching conversations for '\(filter)'.",
             defaultIndex: defaultIndex,
             enterSubmits: true
         )
@@ -921,6 +1202,36 @@ final class SessionRunner {
         )
     }
 
+    private func buildVoiceModePopup(filter: String) -> ComposerPopup {
+        let needle = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let modes = needle.isEmpty ? VoiceInputMode.allCases : VoiceInputMode.allCases.filter {
+            $0.label.contains(needle)
+                || $0.displayName.lowercased().contains(needle)
+                || $0.summary.lowercased().contains(needle)
+        }
+        let current = voiceInputMode
+        let items = modes.map { mode in
+            ComposerPopupItem(
+                id: mode.rawValue,
+                title: mode.label,
+                detail: mode.summary,
+                isCurrent: mode == current,
+                completionText: "/voice \(mode.rawValue)",
+                submitText: "/voice \(mode.rawValue)"
+            )
+        }
+        let defaultIndex = modes.firstIndex(of: current) ?? 0
+
+        return ComposerPopup(
+            key: "voice",
+            header: "Voice input mode (Fn key)",
+            items: items,
+            emptyMessage: "No voice mode matching '\(filter)'.",
+            defaultIndex: defaultIndex,
+            enterSubmits: true
+        )
+    }
+
     private func buildSkillPopup(text: String, cursor: Int) -> ComposerPopup? {
         let chars = Array(text)
         let clampedCursor = min(max(cursor, 0), chars.count)
@@ -970,47 +1281,52 @@ final class SessionRunner {
         )
     }
 
-    private func printHelp() {
+    private func printHelp(dock: LiveTurnComposer? = nil) {
         let items: [(String, String)] = [
-            ("/resume [id]", "Resume a saved thread in the current project"),
-            ("/delete", "Delete the current thread and start a fresh one"),
+            ("/resume [id]", "Resume a saved conversation in the current project"),
+            ("/delete", "Delete the current conversation and start a fresh one"),
             ("/rewind [turn]", "Interactively choose a turn to rewind to"),
-            ("/new", "Clear terminal and start a new conversation thread"),
+            ("/new", "Clear terminal and start a new conversation"),
             ("/compact", "Compact conversation context now"),
             ("/model [cmd|query]", "Switch model, or search / pull / remove (rm) local models"),
             ("/dir [path|rm]", "Add or remove extra writable working directories (/add-dir)"),
             ("/permission [level]", "Choose permission level (or press Shift+Tab)"),
             ("/statusline", "Configure footer status line items and order"),
+            ("/voice [hold|toggle]", "Switch voice mode (\(voiceInputMode.displayName.lowercased()))"),
             ("/skills", "List available skills (invoke inline with $<skill>)"),
+            ("/mcp [refresh]", "List or refresh MCP servers in ~/.modelcraft/mcp.json"),
             ("/tasks", "Show tasks/tickets in this project"),
             ("/diff", "Show git status and diff summary"),
             ("$<skill>", "Invoke a skill inline in your prompt"),
+            ("Fn", "Voice input (hold to talk, or press to start/stop)"),
             ("Ctrl+V", "Paste image, video, audio, or PDF as [IMAGE #1]"),
             ("!<command>", "Run a local shell command immediately"),
             ("Shift+Tab", "Cycle permission level from the prompt"),
             ("/help", "Show this help"),
-            ("/exit, /quit", "Exit ModelCraft CLI"),
+            ("/exit, /quit", "Exit Cedar CLI"),
         ]
-        print("")
+        var lines = [""]
         for (cmd, desc) in items {
             let padded = cmd.padding(toLength: 21, withPad: " ", startingAt: 0)
-            print("  \(ANSI.cyan(padded)) \(ANSI.dim(desc))")
+            lines.append("  \(ANSI.cyan(padded)) \(ANSI.dim(desc))")
         }
-        print("")
+        lines.append("")
+        emit(lines.joined(separator: "\n") + "\n", dock: dock)
     }
 
     // MARK: - /model
 
-    private func handleModelCommand(_ argument: String) async {
+    private func handleModelCommand(_ argument: String, dock: LiveTurnComposer? = nil) async {
         let subparts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         let subcommand = subparts.first.map { String($0).lowercased() } ?? ""
         let rest = subparts.count > 1 ? String(subparts[1]).trimmingCharacters(in: .whitespaces) : ""
 
         switch subcommand {
         case "search":
-            await handleModelSearch(rest)
+            await handleModelSearch(rest, dock: dock)
             return
         case "pull":
+            lastOperationNoticePlain = nil
             await handleModelPull(rest)
             return
         case "remove", "rm":
@@ -1022,10 +1338,14 @@ final class SessionRunner {
 
         await modelStore.reload()
         guard !modelStore.models.isEmpty else {
-            print(ANSI.dim("No local models installed. Run `/model search <query>` and `/model pull <org/model-id>`.\n"))
+            emitOperationNotice(
+                ANSI.dim("No local models installed. Run `/model search <query>` and `/model pull <org/model-id>`."),
+                dock: dock
+            )
             return
         }
 
+        let liveSuffix = dock != nil ? " \(ANSI.dim("(applies to next turn)"))" : ""
         if argument.isEmpty {
             let options = modelStore.models.map { item in
                 let size = CLIRuntime.formatBytes(item.size)
@@ -1037,13 +1357,16 @@ final class SessionRunner {
                     isCurrent: item.id == model?.id
                 )
             }
-            if let picked = await InteractivePrompt.pickOption(
-                title: "Select local model",
-                options: options
-            ), let matched = modelStore.models.first(where: { $0.id == picked.id }) {
+            if let picked = await runInteractiveTTY(dock: dock, {
+                await InteractivePrompt.pickOption(
+                    title: "Select local model",
+                    options: options
+                )
+            }), let matched = modelStore.models.first(where: { $0.id == picked.id }) {
                 model = matched
                 CLIRuntime.defaultModelID = matched.id
-                print("\(ANSI.green("✓")) Switched model to \(ANSI.bold(matched.id))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Switched model to \(ANSI.bold(matched.id))\(liveSuffix)", dock: dock)
+                dock?.refreshDock()
             }
             return
         }
@@ -1052,13 +1375,14 @@ final class SessionRunner {
             let matched = try CLIRuntime.resolveModel(query: argument, in: modelStore)
             model = matched
             CLIRuntime.defaultModelID = matched.id
-            print("\(ANSI.green("✓")) Switched model to \(ANSI.bold(matched.id))\n")
+            emitOperationNotice("\(ANSI.green("✓")) Switched model to \(ANSI.bold(matched.id))\(liveSuffix)", dock: dock)
+            dock?.refreshDock()
         } catch {
-            print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true, dock: dock)
         }
     }
 
-    private func handleModelSearch(_ rawQuery: String) async {
+    private func handleModelSearch(_ rawQuery: String, dock: LiveTurnComposer? = nil) async {
         var category: ModelCategory = .text
         var tokens: [String] = []
         let parts = rawQuery.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -1079,21 +1403,34 @@ final class SessionRunner {
         let query = tokens.joined(separator: " ")
 
         do {
-            print(ANSI.dim("Searching compatible models…"))
+            emit(ANSI.dim("Searching compatible models…") + "\n", dock: dock)
             let selectedCategory = category
-            let (models, _) = try await CLIRuntime.runInterruptible {
-                try await ModelService.searchModel(
+            let models: [ModelStoreModel]
+            if dock != nil {
+                let (fetched, _) = try await ModelService.searchModel(
                     keyword: query,
                     category: selectedCategory,
                     page: 0,
                     pageSize: 15
                 )
+                guard !Task.isCancelled else { return }
+                models = fetched
+            } else {
+                let (fetched, _) = try await CLIRuntime.runInterruptible {
+                    try await ModelService.searchModel(
+                        keyword: query,
+                        category: selectedCategory,
+                        page: 0,
+                        pageSize: 15
+                    )
+                }
+                models = fetched
             }
             guard !models.isEmpty else {
-                print(ANSI.dim("No compatible models found.\n"))
+                emit(ANSI.dim("No compatible models found.") + "\n\n", dock: dock)
                 return
             }
-            print("")
+            var lines = [""]
             for item in models {
                 let fit: String = switch item.deviceFit {
                 case .recommended: ANSI.green("recommended")
@@ -1101,13 +1438,18 @@ final class SessionRunner {
                 case .incompatible: ANSI.red("incompatible")
                 }
                 let size = item.downloadSizeInBytes.map(CLIRuntime.formatBytes) ?? "size unknown"
-                print("  \(ANSI.bold(item.id))  [\(fit)]  \(ANSI.dim("\(size), \(item.downloads.formatted()) downloads"))")
+                lines.append("  \(ANSI.bold(item.id))  [\(fit)]  \(ANSI.dim("\(size), \(item.downloads.formatted()) downloads"))")
             }
-            print("\n\(ANSI.dim("Run `/model pull <org/model-id>` to download a model."))\n")
+            lines.append("")
+            lines.append(ANSI.dim("Run `/model pull <org/model-id>` to download a model."))
+            lines.append("")
+            emit(lines.joined(separator: "\n") + "\n", dock: dock)
+        } catch is CancellationError {
+            return
         } catch is CLIInterruptedError {
-            print("\n\(ANSI.yellow("Interrupted."))\n")
+            emit("\n\(ANSI.yellow("Interrupted."))\n\n", dock: dock)
         } catch {
-            print("\(ANSI.boldRed("Search failed:")) \(error.localizedDescription)\n")
+            emit("\(ANSI.boldRed("Search failed:")) \(error.localizedDescription)\n\n", dock: dock)
         }
     }
 
@@ -1153,7 +1495,7 @@ final class SessionRunner {
     private func handleModelRemove(_ query: String) async {
         await modelStore.reload()
         guard !modelStore.models.isEmpty else {
-            print(ANSI.dim("No local models installed.\n"))
+            emitOperationNotice(ANSI.dim("No local models installed."))
             return
         }
 
@@ -1176,7 +1518,7 @@ final class SessionRunner {
             do {
                 targetID = try CLIRuntime.resolveModel(query: query, in: modelStore).id
             } catch {
-                print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+                emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true)
                 return
             }
         }
@@ -1190,30 +1532,38 @@ final class SessionRunner {
             if model?.id == targetID {
                 model = CLIRuntime.resolveOptionalModel(in: modelStore)
             }
-            print("\(ANSI.green("✓")) Removed \(ANSI.bold(targetID))\n")
+            emitOperationNotice("\(ANSI.green("✓")) Removed \(ANSI.bold(targetID))")
         } catch {
-            print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true)
         }
     }
 
     // MARK: - /dir (/add-dir)
 
-    private func handleDirCommand(_ argument: String) async {
+    private func handleDirCommand(_ argument: String, dock: LiveTurnComposer? = nil) async {
         let trimmed = argument.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.lowercased() == "list" {
-            print("")
-            print("  \(ANSI.bold("Primary working directory:"))")
-            print("    \(ANSI.green("●")) \(CLIRuntime.abbreviatedPath(workingDirectory))")
+            var lines = [
+                "",
+                "  \(ANSI.bold("Primary working directory:"))",
+                "    \(ANSI.green("●")) \(CLIRuntime.abbreviatedPath(workingDirectory))",
+            ]
             let added = executor.additionalWorkingDirectories
             if added.isEmpty {
-                print("\n  \(ANSI.dim("No additional working directories added. Type `/dir` to browse/search folders or `/dir <path>`."))\n")
+                lines.append("")
+                lines.append("  \(ANSI.dim("No additional working directories added. Type `/dir` to browse/search folders or `/dir <path>`."))")
+                lines.append("")
             } else {
-                print("\n  \(ANSI.bold("Additional writable directories:"))")
+                lines.append("")
+                lines.append("  \(ANSI.bold("Additional writable directories:"))")
                 for dir in added {
-                    print("    \(ANSI.cyan("●")) \(CLIRuntime.abbreviatedPath(dir))")
+                    lines.append("    \(ANSI.cyan("●")) \(CLIRuntime.abbreviatedPath(dir))")
                 }
-                print("\n  \(ANSI.dim("Run `/dir rm [path]` to remove a directory."))\n")
+                lines.append("")
+                lines.append("  \(ANSI.dim("Run `/dir rm [path]` to remove a directory."))")
+                lines.append("")
             }
+            emit(lines.joined(separator: "\n") + "\n", dock: dock)
             return
         }
 
@@ -1222,34 +1572,34 @@ final class SessionRunner {
         let rest = subparts.count > 1 ? String(subparts[1]).trimmingCharacters(in: .whitespaces) : ""
 
         if subcommand == "rm" || subcommand == "remove" {
-            await handleDirRemove(rest)
+            await handleDirRemove(rest, dock: dock)
             return
         }
 
         guard let resolved = resolveExistingDirectory(trimmed) else {
-            print("\(ANSI.boldRed("Error:")) Directory does not exist: \(trimmed)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) Directory does not exist: \(trimmed)", isError: true, dock: dock)
             return
         }
         if resolved == workingDirectory {
-            print("\(ANSI.dim("Already the primary working directory:")) \(CLIRuntime.abbreviatedPath(resolved))\n")
+            emitOperationNotice("\(ANSI.dim("Already the primary working directory:")) \(CLIRuntime.abbreviatedPath(resolved))", dock: dock)
             return
         }
         if executor.additionalWorkingDirectories.contains(resolved) {
-            print("\(ANSI.dim("Directory already added:")) \(CLIRuntime.abbreviatedPath(resolved))\n")
+            emitOperationNotice("\(ANSI.dim("Directory already added:")) \(CLIRuntime.abbreviatedPath(resolved))", dock: dock)
             return
         }
         do {
             let added = try executor.threadService.addWorkingDirectory(resolved)
-            print("\(ANSI.green("✓")) Added writable directory \(ANSI.bold(CLIRuntime.abbreviatedPath(added)))\n")
+            emitOperationNotice("\(ANSI.green("✓")) Added writable directory \(ANSI.bold(CLIRuntime.abbreviatedPath(added)))", dock: dock)
         } catch {
-            print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true, dock: dock)
         }
     }
 
-    private func handleDirRemove(_ query: String) async {
+    private func handleDirRemove(_ query: String, dock: LiveTurnComposer? = nil) async {
         let added = executor.additionalWorkingDirectories
         guard !added.isEmpty else {
-            print(ANSI.dim("No additional working directories added.\n"))
+            emitOperationNotice(ANSI.dim("No additional working directories added."), dock: dock)
             return
         }
 
@@ -1262,10 +1612,12 @@ final class SessionRunner {
                     detail: dir.path
                 )
             }
-            guard let picked = await InteractivePrompt.pickOption(
-                title: "Remove writable working directory",
-                options: options
-            ), let matched = added.first(where: { $0.path == picked.id }) else {
+            guard let picked = await runInteractiveTTY(dock: dock, {
+                await InteractivePrompt.pickOption(
+                    title: "Remove writable working directory",
+                    options: options
+                )
+            }), let matched = added.first(where: { $0.path == picked.id }) else {
                 return
             }
             target = matched
@@ -1279,18 +1631,18 @@ final class SessionRunner {
         }) {
             target = matched
         } else {
-            print("\(ANSI.yellow("No added directory matching:")) \(query)\n")
+            emitOperationNotice("\(ANSI.yellow("No added directory matching:")) \(query)", isError: true, dock: dock)
             return
         }
 
         if executor.threadService.removeWorkingDirectory(target) {
-            print("\(ANSI.green("✓")) Removed directory \(ANSI.bold(CLIRuntime.abbreviatedPath(target)))\n")
+            emitOperationNotice("\(ANSI.green("✓")) Removed directory \(ANSI.bold(CLIRuntime.abbreviatedPath(target)))", dock: dock)
         }
     }
 
     // MARK: - /permission
 
-    private func handlePermissionCommand(_ argument: String) async {
+    private func handlePermissionCommand(_ argument: String, dock: LiveTurnComposer? = nil) async {
         if argument.isEmpty {
             let current = executor.permissionLevel
             let options = PermissionLevel.allCases.map { level in
@@ -1301,32 +1653,37 @@ final class SessionRunner {
                     isCurrent: level == current
                 )
             }
-            if let picked = await InteractivePrompt.pickOption(
-                title: "Permission level (Shift+Tab cycles anytime)",
-                options: options
-            ), let level = PermissionLevel(argument: picked.id) {
+            if let picked = await runInteractiveTTY(dock: dock, {
+                await InteractivePrompt.pickOption(
+                    title: "Permission level (Shift+Tab cycles anytime)",
+                    options: options
+                )
+            }), let level = PermissionLevel(argument: picked.id) {
                 executor.permissionLevel = level
-                print("\(ANSI.green("✓")) Permission level set to \(ANSI.permissionBadge(level))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Permission level set to \(ANSI.permissionBadge(level))", dock: dock)
+                dock?.refreshDock()
             }
             return
         }
 
         guard let level = PermissionLevel(argument: argument) else {
-            print("\(ANSI.yellow("Invalid permission level:")) \(argument). Choose ask, auto, or full-access.\n")
+            emitOperationNotice("\(ANSI.yellow("Invalid permission level:")) \(argument). Choose ask, auto, or full-access.", isError: true, dock: dock)
             return
         }
         executor.permissionLevel = level
-        print("\(ANSI.green("✓")) Permission level set to \(ANSI.permissionBadge(level))\n")
+        emitOperationNotice("\(ANSI.green("✓")) Permission level set to \(ANSI.permissionBadge(level))", dock: dock)
+        dock?.refreshDock()
     }
 
     // MARK: - /statusline
 
-    private func handleStatusLineCommand(_ argument: String) async {
+    private func handleStatusLineCommand(_ argument: String, dock: LiveTurnComposer? = nil) async {
         let trimmed = argument.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased() == "reset" {
             CLIRuntime.resetStatusLineItems()
             statusLineItems = StatusLineItem.defaultItems
-            print("\(ANSI.green("✓")) Status line reset to defaults.\n")
+            emitOperationNotice("\(ANSI.green("✓")) Status line reset to defaults.", dock: dock)
+            dock?.refreshDock()
             return
         }
 
@@ -1335,13 +1692,14 @@ final class SessionRunner {
             if tokens == ["none"] || tokens == ["off"] {
                 statusLineItems = []
                 CLIRuntime.statusLineItems = []
-                print("\(ANSI.green("✓")) Status line hidden.\n")
+                emitOperationNotice("\(ANSI.green("✓")) Status line hidden.", dock: dock)
+                dock?.refreshDock()
                 return
             }
             var parsed: [StatusLineItem] = []
             var invalid: [String] = []
             for token in tokens {
-                if let item = StatusLineItem(rawValue: token) {
+                if let item = StatusLineItem(persistedOrToken: token) {
                     if !parsed.contains(item) { parsed.append(item) }
                 } else {
                     invalid.append(token)
@@ -1349,28 +1707,38 @@ final class SessionRunner {
             }
             if !invalid.isEmpty {
                 let valid = StatusLineItem.allCases.map(\.rawValue).joined(separator: ", ")
-                print("\(ANSI.yellow("Unknown status line item(s):")) \(invalid.joined(separator: ", "))")
-                print(ANSI.dim("Available items: \(valid)\n"))
+                emitOperationNotice(
+                    "\(ANSI.yellow("Unknown status line item(s):")) \(invalid.joined(separator: ", "))\n"
+                        + ANSI.dim("Available items: \(valid)"),
+                    isError: true,
+                    dock: dock
+                )
                 return
             }
             statusLineItems = parsed
             CLIRuntime.statusLineItems = parsed
-            print("\(ANSI.green("✓")) Status line updated.\n")
+            emitOperationNotice("\(ANSI.green("✓")) Status line updated.", dock: dock)
+            dock?.refreshDock()
             return
         }
 
-        if let updated = await InteractivePrompt.configureStatusLine(
-            currentItems: statusLineItems,
-            snapshot: currentStatusSnapshot()
-        ) {
+        let currentItems = statusLineItems
+        let snapshot = currentStatusSnapshot(includeGitBranch: true)
+        if let updated = await runInteractiveTTY(dock: dock, {
+            await InteractivePrompt.configureStatusLine(
+                currentItems: currentItems,
+                snapshot: snapshot
+            )
+        }) {
             statusLineItems = updated
             CLIRuntime.statusLineItems = updated
             if updated.isEmpty {
-                print("\(ANSI.green("✓")) Status line hidden.\n")
+                emitOperationNotice("\(ANSI.green("✓")) Status line hidden.", dock: dock)
             } else {
                 let names = updated.map(\.label).joined(separator: ", ")
-                print("\(ANSI.green("✓")) Status line saved: \(ANSI.dim(names))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Status line saved: \(ANSI.dim(names))", dock: dock)
             }
+            dock?.refreshDock()
         }
     }
 
@@ -1383,13 +1751,13 @@ final class SessionRunner {
                 thread = matched
                 pendingDraft = nil
                 let shortID = String(matched.id.uuidString.prefix(8)).lowercased()
-                print("\(ANSI.green("✓")) Resumed \(ANSI.bold(matched.title ?? "Untitled")) \(ANSI.dim("(\(shortID))"))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Resumed \(ANSI.bold(matched.title ?? "Untitled")) \(ANSI.dim("(\(shortID))"))")
                 return
             }
 
             let threads = try CLIRuntime.fetchThreads(project: project, limit: 20)
             guard !threads.isEmpty else {
-                print(ANSI.dim("No saved threads in \(project.title).\n"))
+                emitOperationNotice(ANSI.dim("No saved conversations in \(project.title)."))
                 return
             }
             let options = threads.map { item in
@@ -1403,21 +1771,21 @@ final class SessionRunner {
                 )
             }
             if let picked = await InteractivePrompt.pickOption(
-                title: "Resume thread in \(project.title)",
+                title: "Resume conversation in \(project.title)",
                 options: options
             ), let matched = threads.first(where: { $0.id.uuidString == picked.id }) {
                 thread = matched
                 pendingDraft = nil
-                print("\(ANSI.green("✓")) Resumed \(ANSI.bold(matched.title ?? "Untitled"))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Resumed \(ANSI.bold(matched.title ?? "Untitled"))")
             }
         } catch {
-            print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true)
         }
     }
 
     private func handleDeleteCommand() {
         guard let activeThread = thread else {
-            print(ANSI.dim("No active thread to delete.\n"))
+            emitOperationNotice(ANSI.dim("No active conversation to delete."))
             return
         }
         do {
@@ -1425,9 +1793,9 @@ final class SessionRunner {
             try activeThread.deleteFromApp()
             thread = nil
             pendingDraft = nil
-            print("\(ANSI.green("✓")) Deleted \(ANSI.bold(label)).\n")
+            emitOperationNotice("\(ANSI.green("✓")) Deleted \(ANSI.bold(label)).")
         } catch {
-            print("\(ANSI.boldRed("Error:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Error:")) \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -1435,7 +1803,7 @@ final class SessionRunner {
 
     private func handleRewindCommand(_ argument: String) async {
         guard let activeThread = thread else {
-            print(ANSI.dim("No user turn to rewind.\n"))
+            emitOperationNotice(ANSI.dim("No user turn to rewind."))
             return
         }
         let userTurns: [(turnNumber: Int, message: Message)] = activeThread.conversation
@@ -1444,7 +1812,7 @@ final class SessionRunner {
             .map { (turnNumber: $0.offset + 1, message: $0.element) }
 
         guard !userTurns.isEmpty else {
-            print(ANSI.dim("No user turn to rewind.\n"))
+            emitOperationNotice(ANSI.dim("No user turn to rewind."))
             return
         }
 
@@ -1489,7 +1857,10 @@ final class SessionRunner {
             } else {
                 let numeric = normalized.hasPrefix("#") ? String(normalized.dropFirst()) : normalized
                 guard let number = Int(numeric), number >= 1, number <= userTurns.count else {
-                    print("\(ANSI.yellow("Invalid turn:")) \(argument). Choose 1–\(userTurns.count) or run \(ANSI.bold("/rewind")) to pick interactively.\n")
+                    emitOperationNotice(
+                        "\(ANSI.yellow("Invalid turn:")) \(argument). Choose 1–\(userTurns.count) or run \(ANSI.bold("/rewind")) to pick interactively.",
+                        isError: true
+                    )
                     return
                 }
                 selected = userTurns[number - 1]
@@ -1502,10 +1873,10 @@ final class SessionRunner {
                 let discardedTurns = userTurns.count - selected.turnNumber + 1
                 let turnsLabel = discardedTurns == 1 ? "1 turn" : "\(discardedTurns) turns"
                 let preview = Self.rewindPreview(for: draft)
-                print("\(ANSI.green("✓")) Rewound to before turn #\(selected.turnNumber) (discarded \(turnsLabel)): \(ANSI.dim(TerminalRenderer.truncateInline(preview, maxLength: 80)))\n")
+                emitOperationNotice("\(ANSI.green("✓")) Rewound to before turn #\(selected.turnNumber) (discarded \(turnsLabel)): \(ANSI.dim(TerminalRenderer.truncateInline(preview, maxLength: 80)))")
             }
         } catch {
-            print("\(ANSI.boldRed("Rewind failed:")) \(error.localizedDescription)\n")
+            emitOperationNotice("\(ANSI.boldRed("Rewind failed:")) \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -1582,16 +1953,45 @@ final class SessionRunner {
         }
     }
 
+    // MARK: - /voice
+
+    private func handleVoiceCommand(_ argument: String, dock: LiveTurnComposer? = nil) {
+        let normalized = argument.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nextMode: VoiceInputMode
+        if normalized.isEmpty {
+            nextMode = voiceInputMode.toggled
+        } else if let parsed = VoiceInputMode(argument: normalized) {
+            nextMode = parsed
+        } else {
+            emitOperationNotice(
+                "\(ANSI.yellow("Unknown voice mode:")) \(argument). Choose \(ANSI.bold("hold")) or \(ANSI.bold("toggle")), or run \(ANSI.bold("/voice")) to switch.",
+                isError: true,
+                dock: dock
+            )
+            return
+        }
+
+        voiceInputMode = nextMode
+        CLIRuntime.voiceInputMode = nextMode
+
+        let styled = "\(ANSI.green("✓")) Voice mode: \(ANSI.bold(nextMode.displayName)) \(ANSI.dim("(\(nextMode.shortHint))"))"
+        if let dock {
+            dock.setVoiceMode(nextMode, notice: ANSI.strip(styled))
+            return
+        }
+        emitOperationNotice(styled)
+    }
+
     // MARK: - /tasks & /skills
 
-    private func printTasks() {
+    private func printTasks(dock: LiveTurnComposer? = nil) {
         let context = ModelContainer.shared.mainContext
         let tickets = (try? context.fetch(Ticket.fetch(thread: thread, project: project))) ?? []
         guard !tickets.isEmpty else {
-            print(ANSI.dim("No tasks recorded for this project.\n"))
+            emit(ANSI.dim("No tasks recorded for this project.") + "\n\n", dock: dock)
             return
         }
-        print("")
+        var lines = [""]
         for ticket in tickets.prefix(15) {
             let statusColor: String = switch ticket.status {
             case .completed: ANSI.green(ticket.status.rawValue)
@@ -1600,25 +2000,74 @@ final class SessionRunner {
             case .blocked, .paused: ANSI.yellow(ticket.status.rawValue)
             case .waiting: ANSI.dim(ticket.status.rawValue)
             }
-            print("  [\(statusColor)] \(ANSI.bold(ticket.title))")
+            lines.append("  [\(statusColor)] \(ANSI.bold(ticket.title))")
             if !ticket.progress.isEmpty {
-                print("    \(ANSI.dim(TerminalRenderer.truncateInline(ticket.progress, maxLength: 100)))")
+                lines.append("    \(ANSI.dim(TerminalRenderer.truncateInline(ticket.progress, maxLength: 100)))")
             }
         }
-        print("")
+        lines.append("")
+        emit(lines.joined(separator: "\n") + "\n", dock: dock)
     }
 
-    private func printSkills() {
+    private func printSkills(dock: LiveTurnComposer? = nil) {
         SkillManager.shared.loadSkills()
         let skills = SkillManager.shared.skills.values.sorted { $0.name < $1.name }
         guard !skills.isEmpty else {
-            print(ANSI.dim("No skills discovered.\n"))
+            emit(ANSI.dim("No skills discovered.") + "\n\n", dock: dock)
             return
         }
-        print("")
+        var lines = [""]
         for skill in skills {
-            print("  \(ANSI.cyan("$\(skill.name)")) — \(ANSI.dim(TerminalRenderer.truncateInline(skill.description, maxLength: 90)))")
+            lines.append("  \(ANSI.cyan("$\(skill.name)")) — \(ANSI.dim(TerminalRenderer.truncateInline(skill.description, maxLength: 90)))")
         }
-        print("\n\(ANSI.dim("Mention $<skill-name> in any message to activate a skill."))\n")
+        lines.append("")
+        lines.append(ANSI.dim("Mention $<skill-name> in any message to activate a skill."))
+        lines.append("")
+        emit(lines.joined(separator: "\n") + "\n", dock: dock)
+    }
+
+    private func handleMCPCommand(_ argument: String, dock: LiveTurnComposer? = nil) async {
+        let parts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        let subcommand = parts.first?.lowercased() ?? ""
+
+        if subcommand == "refresh" || subcommand == "sync" {
+            let target = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : nil
+            let results = await CLIMCPConfig.refresh(serverID: target)
+            guard !results.isEmpty else {
+                let message = target.map { "No MCP server matching '\($0)' in \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))." }
+                    ?? "No MCP servers configured in \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))."
+                emitOperationNotice(ANSI.dim(message), dock: dock)
+                return
+            }
+            var lines = [""]
+            for result in results {
+                if let count = result.toolCount {
+                    lines.append("  \(ANSI.green("✓")) \(ANSI.bold(result.server.name)) (\(result.server.id)) — \(ANSI.dim("\(count) tool\(count == 1 ? "" : "s")"))")
+                } else {
+                    lines.append("  \(ANSI.red("✗")) \(ANSI.bold(result.server.name)) (\(result.server.id)) — \(ANSI.dim(result.error ?? "failed"))")
+                }
+            }
+            lines.append("")
+            emit(lines.joined(separator: "\n") + "\n", dock: dock)
+            return
+        }
+
+        let servers = CLIMCPConfig.reload()
+        guard !servers.isEmpty else {
+            emit(ANSI.dim("No MCP servers configured. Add servers to \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL)).") + "\n\n", dock: dock)
+            return
+        }
+        var lines = [""]
+        for server in servers {
+            let summaries = MCPTool.installedToolSummaries(of: server)
+            let status = MCPTool.isInstalled(server)
+                ? "\(summaries.count) tool\(summaries.count == 1 ? "" : "s")"
+                : "not synced"
+            lines.append("  \(ANSI.cyan(server.id)) (\(server.name)) — \(ANSI.dim(status))")
+        }
+        lines.append("")
+        lines.append(ANSI.dim("Run /mcp refresh to sync tools from \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))."))
+        lines.append("")
+        emit(lines.joined(separator: "\n") + "\n", dock: dock)
     }
 }

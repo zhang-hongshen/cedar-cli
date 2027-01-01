@@ -1,13 +1,10 @@
 import ArgumentParser
 import Darwin
-import Foundation
-import ModelCraftKit
-import class ModelCraftKit.Thread
 
 @main
-struct ModelCraftCLI: AsyncParsableCommand {
+struct CedarCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "modelcraft",
+        commandName: "cedar",
         abstract: "Local-first terminal AI coding assistant.",
         version: "0.1.0"
     )

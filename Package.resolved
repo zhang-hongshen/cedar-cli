@@ -1,5 +1,5 @@
 {
-  "originHash" : "b7eefd22efa7cec7e48749527ae5e97279a40d0f0f0710de766241d05fcb4b0b",
+  "originHash" : "9a030e3e4eaf1d9f9f3571435851680e68e57f581149fbe35179015781784c8f",
   "pins" : [
     {
       "identity" : "alamofire",
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/zhang-hongshen/ModelCraftKit.git",
       "state" : {
-        "revision" : "4d416d479e5c000eadef6ef39f6695f7dcac7409",
-        "version" : "0.2.2"
+        "revision" : "8bf985f488c53db5b21d3a86b4fb546e1185c521",
+        "version" : "0.3.1"
       }
     },
     {
