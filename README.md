@@ -1,12 +1,8 @@
 # Cedar CLI
 
-**Cedar CLI (`cedar`, shortcut `mc`, legacy alias `modelcraft`) is a local-first AI coding assistant that runs directly in your terminal.**
+Run `cedar` in your terminal to explore a codebase, edit files, and run commands with a local model.
 
-Run local models on Apple silicon with file patching, sandboxed shell commands, project search, skills, MCP servers, and persistent conversations—no cloud API keys required.
-
-> Looking for a desktop interface? Cedar CLI shares local models and skills with the [Cedar](https://github.com/zhang-hongshen/ModelCraft) macOS app, while storing its own session data and MCP server configuration in `~/.modelcraft`.
-
----
+Cedar CLI shares downloaded models and skills with the [Cedar Mac app](https://github.com/zhang-hongshen/Cedar). Conversations and MCP settings stay separate.
 
 ## Requirements
 
@@ -14,45 +10,45 @@ Run local models on Apple silicon with file patching, sandboxed shell commands, 
 
 ## Installation
 
-1. **Install via curl**
+1. **Install or update via curl**
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/zhang-hongshen/modelcraft-cli/main/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/zhang-hongshen/cedar-cli/main/install.sh | sh
    ```
 
 2. **Download from GitHub Releases**
 
-   Download the latest `cedar_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `cedar` alongside its `*.bundle` directories, and link `cedar` and `mc` into your `PATH`:
+   Download and extract `cedar_<version>_macos_arm64.tar.gz` from [GitHub Releases](https://github.com/zhang-hongshen/cedar-cli/releases). From the extracted folder, copy the executable and its resource bundles together. Link only `cedar` into a directory on your `PATH`.
 
    ```bash
-   mkdir -p ~/.local/lib/modelcraft ~/.local/bin
-   tar -xzf cedar_*_macos_arm64.tar.gz -C ~/.local/lib/modelcraft
-   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/cedar
-   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/modelcraft
-   ln -sf ~/.local/lib/modelcraft/cedar ~/.local/bin/mc
+   mkdir -p ~/.local/lib/cedar ~/.local/bin
+   cp -R cedar *.bundle ~/.local/lib/cedar/
+   ln -s ~/.local/lib/cedar/cedar ~/.local/bin/cedar
    ```
+
+The installer accepts `CEDAR_CLI_VERSION` for a release tag, `CEDAR_CLI_INSTALL_DIR` for the executable and bundles, and `CEDAR_CLI_BIN_DIR` for the `cedar` link.
 
 ## Usage
 
-Open your repository and start an interactive session with `cedar` (or `mc`):
+Run `cedar` in your project folder to start a conversation.
 
 ```bash
 cd /path/to/your-project
-mc
+cedar
 ```
 
-If you don't have a local model installed yet, search and download one right inside the session:
+If you need a model, search for one and download it from the Cedar prompt.
 
 ```text
 /model search qwen
 /model pull mlx-community/Qwen3-8B-4bit
 ```
 
-You can also launch with a different working root or an initial prompt:
+Use `--cd` to work in another folder. You can include a request when you start Cedar.
 
 ```bash
-mc --cd /path/to/project
-mc "Inspect this repository and explain its architecture"
+cedar --cd /path/to/project
+cedar --cd /path/to/project "Explain how the app starts"
 ```
 
 ---
@@ -76,7 +72,7 @@ mc "Inspect this repository and explain its architecture"
 - **Shell escape (`!<command>`)**: prefix any line with `!` (for example `!git status`) to run a local shell command immediately in the working directory.
 - **Multi-line input**: wrap blocks in `"""` on their own lines, or end a line with `\` to continue on the next line.
 - **Quick permission cycling (`Shift+Tab`)**: press `Shift+Tab` in the composer at any time to cycle through permission levels without losing your current input.
-- **Session controls**: press `Ctrl+C` to cancel an active turn cleanly; press `Ctrl+D` or enter `/exit` (`/quit`, `/q`) to leave.
+- **Session controls** — Press `Ctrl+C` to stop a reply. To exit, press `Ctrl+D` at an empty prompt or enter `/exit`.
 
 ---
 
@@ -126,18 +122,11 @@ You can also pass items directly (`/statusline current-dir permission model cont
 | `/statusline` | Configure footer status line items and order |
 | `/voice [hold\|toggle]` | Switch `Fn` voice input between hold-to-talk and press-to-toggle |
 | `/skills` | List discovered skills (invoke inline with `$<skill-name>`) |
-| `/mcp [refresh [id]]` | List or refresh MCP servers configured in `~/.modelcraft/mcp.json` |
+| `/mcp [refresh [id]]` | List servers and show the active configuration path (`~/.cedar/mcp.json` on `main`). Use `/mcp refresh` to sync tools. |
 | `/tasks` | Show tasks/tickets in the current project |
 | `/diff` | Show `git status -s` and `git diff --stat` in the working directory |
-| `/help`, `/?` | Show available commands |
+| `/help`, `/?`, `?` | Show commands and keyboard shortcuts |
 | `/exit`, `/quit`, `/q` | Exit the session |
-
----
-
-## Environment variables
-
-- `NO_COLOR`: disable ANSI color output.
-- `CLICOLOR_FORCE=1`: force ANSI color output even when output is not a TTY.
 
 ---
 

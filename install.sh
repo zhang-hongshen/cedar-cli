@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
 
-REPO="zhang-hongshen/modelcraft-cli"
-INSTALL_DIR="${MODELCRAFT_INSTALL_DIR:-$HOME/.local/lib/modelcraft}"
-BIN_DIR="${MODELCRAFT_BIN_DIR:-$HOME/.local/bin}"
-REQUESTED_VERSION="${MODELCRAFT_VERSION:-}"
+REPO="zhang-hongshen/cedar-cli"
+INSTALL_DIR="${CEDAR_CLI_INSTALL_DIR:-$HOME/.local/lib/cedar}"
+BIN_DIR="${CEDAR_CLI_BIN_DIR:-$HOME/.local/bin}"
+REQUESTED_VERSION="${CEDAR_CLI_VERSION:-}"
+LEGACY_NAME="modelcraft"
+LEGACY_DIR="$HOME/.local/lib/$LEGACY_NAME"
 
 info() {
   printf '%s\n' "$*"
@@ -17,6 +19,14 @@ fail() {
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
+}
+
+# Only replace links owned by the current or previous installer.
+is_cedar_link() {
+  case "$(readlink "$1" 2>/dev/null || true)" in
+    "$INSTALL_DIR/cedar"|"$INSTALL_DIR/$LEGACY_NAME"|"$LEGACY_DIR/cedar"|"$LEGACY_DIR/$LEGACY_NAME") return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 check_platform() {
@@ -69,32 +79,20 @@ main() {
   trap 'rm -rf "$tmp_dir" "${stage_dir:-}"' EXIT INT TERM
 
   info "Downloading Cedar CLI ${version}..."
-  if ! curl -fsSL --progress-bar "$url" -o "$tmp_dir/$archive"; then
-    archive="modelcraft_${version}_macos_arm64.tar.gz"
-    url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
-    curl -fsSL --progress-bar "$url" -o "$tmp_dir/$archive" || fail "Failed to download $url"
-  fi
+  curl -fsSL --progress-bar "$url" -o "$tmp_dir/$archive" || fail "Failed to download $url"
 
   extract_dir="$tmp_dir/extract"
   mkdir -p "$extract_dir"
   tar -xzf "$tmp_dir/$archive" -C "$extract_dir"
 
-  if [ ! -f "$extract_dir/cedar" ] && [ -f "$extract_dir/modelcraft" ]; then
-    mv "$extract_dir/modelcraft" "$extract_dir/cedar"
-  fi
   [ -f "$extract_dir/cedar" ] || fail "Archive did not contain expected 'cedar' binary."
   chmod +x "$extract_dir/cedar"
 
   mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
-  for command in cedar modelcraft mc; do
-    dest="$BIN_DIR/$command"
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-      case "$(readlink "$dest" 2>/dev/null || true)" in
-        "$INSTALL_DIR/cedar"|"$INSTALL_DIR/modelcraft") ;;
-        *) fail "Another command already exists at $dest. Choose a different MODELCRAFT_BIN_DIR." ;;
-      esac
-    fi
-  done
+  dest="$BIN_DIR/cedar"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    is_cedar_link "$dest" || fail "Another command already exists at $dest. Choose a different CEDAR_CLI_BIN_DIR."
+  fi
   stage_dir="${INSTALL_DIR}.tmp.$$"
   rm -rf "$stage_dir"
   mv "$extract_dir" "$stage_dir"
@@ -105,17 +103,24 @@ main() {
     xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
   fi
 
-  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/cedar"
-  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/modelcraft"
-  ln -sf "$INSTALL_DIR/cedar" "$BIN_DIR/mc"
+  ln -sf "$INSTALL_DIR/cedar" "$dest"
+  # Retire links from earlier installers without touching unrelated commands.
+  for name in "$LEGACY_NAME" mc; do
+    if is_cedar_link "$BIN_DIR/$name"; then
+      unlink "$BIN_DIR/$name"
+    fi
+    if [ -L "$INSTALL_DIR/$name" ]; then
+      unlink "$INSTALL_DIR/$name"
+    fi
+  done
 
   info ""
   info "Installed Cedar CLI ${version} to ${INSTALL_DIR}"
-  info "Linked: ${BIN_DIR}/cedar, ${BIN_DIR}/modelcraft and ${BIN_DIR}/mc"
+  info "Linked: ${BIN_DIR}/cedar"
 
   case ":${PATH:-}:" in
     *":${BIN_DIR}:"*)
-      info "Run 'cedar' or 'mc' to start."
+      info "Run 'cedar' to start."
       ;;
     *)
       shell_rc="$HOME/.zshrc"
@@ -123,7 +128,7 @@ main() {
         */bash) shell_rc="$HOME/.bash_profile" ;;
       esac
       info ""
-      info "Add ${BIN_DIR} to your PATH to run 'mc' from anywhere:"
+      info "Add ${BIN_DIR} to your PATH to run 'cedar' from anywhere:"
       info "  echo 'export PATH=\"${BIN_DIR}:\$PATH\"' >> ${shell_rc}"
       info "  source ${shell_rc}"
       ;;

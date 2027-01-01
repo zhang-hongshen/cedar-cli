@@ -1,13 +1,11 @@
 import Foundation
-import ModelCraftKit
+import CedarKit
 
-/// Loads user-configured MCP servers from `~/.modelcraft/mcp.json` and registers them
-/// into `ModelCraftKit`'s `MCPTool` registry.
+/// Registers the user's MCP servers with the shared tool registry.
 @MainActor
 enum CLIMCPConfig {
-    static var configFileURL: URL {
-        CLIRuntime.dataDirectory.appending(path: "mcp.json")
-    }
+    private static let configFileURL = CLIRuntime.dataDirectory.appending(path: "mcp.json")
+    static let displayPath = CLIRuntime.abbreviatedPath(configFileURL)
 
     private static var registeredIDs: Set<String> = []
 
@@ -39,7 +37,7 @@ enum CLIMCPConfig {
         }
     }
 
-    /// Reloads `~/.modelcraft/mcp.json` and refreshes `tools/list` for all matching servers.
+    /// Reloads the configuration and refreshes `tools/list` for all matching servers.
     static func refresh(serverID: String? = nil) async -> [RefreshResult] {
         let servers = reload()
         let targets: [MCPServer]

@@ -1,8 +1,8 @@
 import Foundation
 import MLXLMCommon
-import ModelCraftKit
-import class ModelCraftKit.Message
-import class ModelCraftKit.Thread
+import CedarKit
+import class CedarKit.Message
+import class CedarKit.Thread
 
 enum LiveCommandAction {
     case handled

@@ -1,6 +1,6 @@
 import Foundation
 import MLXLMCommon
-import ModelCraftKit
+import CedarKit
 
 @MainActor
 enum ModelTools {
@@ -38,7 +38,7 @@ enum ModelTools {
                 }
             },
             isReadOnly: true,
-            activity: .checkModelCraft,
+            activity: .checkCedar,
             icon: "cube.box",
             running: "Listing local models",
             completed: "Listed local models",
@@ -80,7 +80,7 @@ enum ModelTools {
                 }
             },
             isReadOnly: false,
-            activity: .changeModelCraft,
+            activity: .changeCedar,
             icon: "cube.box",
             running: "Switching model",
             completed: "Switched model",

@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
-import ModelCraftKit
+import CedarKit
 
 enum ComposerBoxTheme {
     case light
@@ -397,7 +397,7 @@ private final class EventTapRunner: @unchecked Sendable {
             }
             Unmanaged<TapContext>.fromOpaque(userInfo).release()
         }
-        thread.name = "com.zhanghongshen.modelcraft-cli.fn-key-monitor"
+        thread.name = "com.zhanghongshen.cedar-cli.fn-key-monitor"
         thread.start()
     }
 

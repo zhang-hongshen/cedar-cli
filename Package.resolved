@@ -1,5 +1,5 @@
 {
-  "originHash" : "9a030e3e4eaf1d9f9f3571435851680e68e57f581149fbe35179015781784c8f",
+  "originHash" : "b68bb55d2550e8ec2d7b1798c43f9ad4a69902190aebf9cfee8ce98541e11f9e",
   "pins" : [
     {
       "identity" : "alamofire",
@@ -8,6 +8,14 @@
       "state" : {
         "revision" : "bda9ed57d72988a3a2ada33d824583541f86eac6",
         "version" : "5.12.2"
+      }
+    },
+    {
+      "identity" : "cedarkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/zhang-hongshen/CedarKit.git",
+      "state" : {
+        "revision" : "654144c0f9aebad6c10808026c2af61988a375e9"
       }
     },
     {
@@ -44,15 +52,6 @@
       "state" : {
         "revision" : "ca661dc6885f8603e911746838b60d312439a368",
         "version" : "3.33.0"
-      }
-    },
-    {
-      "identity" : "modelcraftkit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/zhang-hongshen/ModelCraftKit.git",
-      "state" : {
-        "revision" : "8bf985f488c53db5b21d3a86b4fb546e1185c521",
-        "version" : "0.3.1"
       }
     },
     {

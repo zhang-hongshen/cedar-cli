@@ -1,14 +1,10 @@
 import Darwin
 import Foundation
 import MLXLMCommon
-import ModelCraftKit
+import CedarKit
 
 enum ANSI {
-    static let isColorEnabled: Bool = {
-        if ProcessInfo.processInfo.environment["NO_COLOR"] != nil { return false }
-        if ProcessInfo.processInfo.environment["CLICOLOR_FORCE"] == "1" { return true }
-        return isatty(STDOUT_FILENO) != 0 || isatty(STDERR_FILENO) != 0
-    }()
+    static let isColorEnabled = isatty(STDOUT_FILENO) != 0 || isatty(STDERR_FILENO) != 0
 
     static let supportsTrueColor: Bool = {
         let env = ProcessInfo.processInfo.environment

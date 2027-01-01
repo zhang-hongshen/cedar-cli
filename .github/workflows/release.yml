@@ -176,8 +176,6 @@ jobs:
           STAGE="build/stage"
           mkdir -p "$STAGE"
           cp -R "$PRODUCTS_DIR/cedar" "$STAGE/"
-          ln -s cedar "$STAGE/mc"
-          ln -s cedar "$STAGE/modelcraft"
           shopt -s nullglob
           for bundle in "$PRODUCTS_DIR"/*.bundle; do
             cp -R "$bundle" "$STAGE/"

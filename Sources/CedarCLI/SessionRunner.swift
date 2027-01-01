@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
-import ModelCraftKit
-import class ModelCraftKit.Message
-import class ModelCraftKit.Thread
+import CedarKit
+import class CedarKit.Message
+import class CedarKit.Thread
 import SwiftData
 
 @MainActor
@@ -613,6 +613,8 @@ final class SessionRunner {
         let expandsInlineList: Bool
     }
 
+    private static let mcpDescription = "List or refresh MCP servers from \(CLIMCPConfig.displayPath)"
+
     private static let slashCommandCatalog: [SlashCommandSpec] = [
         SlashCommandSpec(name: "/resume", description: "Resume a saved conversation in the current project", expandsInlineList: true),
         SlashCommandSpec(name: "/rewind", description: "Choose a conversation turn to rewind to", expandsInlineList: true),
@@ -625,7 +627,7 @@ final class SessionRunner {
         SlashCommandSpec(name: "/delete", description: "Delete the current conversation and start a fresh one", expandsInlineList: false),
         SlashCommandSpec(name: "/compact", description: "Compact conversation context now", expandsInlineList: false),
         SlashCommandSpec(name: "/skills", description: "List discovered skills (invoke inline with $<skill>)", expandsInlineList: false),
-        SlashCommandSpec(name: "/mcp", description: "List or refresh MCP servers from ~/.modelcraft/mcp.json", expandsInlineList: false),
+        SlashCommandSpec(name: "/mcp", description: mcpDescription, expandsInlineList: false),
         SlashCommandSpec(name: "/tasks", description: "Show tasks/tickets in this project", expandsInlineList: false),
         SlashCommandSpec(name: "/diff", description: "Show git status and diff summary", expandsInlineList: false),
         SlashCommandSpec(name: "/help", description: "Show commands and shortcuts", expandsInlineList: false),
@@ -1294,7 +1296,7 @@ final class SessionRunner {
             ("/statusline", "Configure footer status line items and order"),
             ("/voice [hold|toggle]", "Switch voice mode (\(voiceInputMode.displayName.lowercased()))"),
             ("/skills", "List available skills (invoke inline with $<skill>)"),
-            ("/mcp [refresh]", "List or refresh MCP servers in ~/.modelcraft/mcp.json"),
+            ("/mcp [refresh [id]]", Self.mcpDescription),
             ("/tasks", "Show tasks/tickets in this project"),
             ("/diff", "Show git status and diff summary"),
             ("$<skill>", "Invoke a skill inline in your prompt"),
@@ -2034,8 +2036,8 @@ final class SessionRunner {
             let target = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : nil
             let results = await CLIMCPConfig.refresh(serverID: target)
             guard !results.isEmpty else {
-                let message = target.map { "No MCP server matching '\($0)' in \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))." }
-                    ?? "No MCP servers configured in \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))."
+                let message = target.map { "No MCP server matching '\($0)' in \(CLIMCPConfig.displayPath)." }
+                    ?? "No MCP servers configured in \(CLIMCPConfig.displayPath)."
                 emitOperationNotice(ANSI.dim(message), dock: dock)
                 return
             }
@@ -2054,7 +2056,7 @@ final class SessionRunner {
 
         let servers = CLIMCPConfig.reload()
         guard !servers.isEmpty else {
-            emit(ANSI.dim("No MCP servers configured. Add servers to \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL)).") + "\n\n", dock: dock)
+            emit(ANSI.dim("No MCP servers configured. Add servers to \(CLIMCPConfig.displayPath).") + "\n\n", dock: dock)
             return
         }
         var lines = [""]
@@ -2066,7 +2068,7 @@ final class SessionRunner {
             lines.append("  \(ANSI.cyan(server.id)) (\(server.name)) — \(ANSI.dim(status))")
         }
         lines.append("")
-        lines.append(ANSI.dim("Run /mcp refresh to sync tools from \(CLIRuntime.abbreviatedPath(CLIMCPConfig.configFileURL))."))
+        lines.append(ANSI.dim("Run /mcp refresh to sync tools from \(CLIMCPConfig.displayPath)."))
         lines.append("")
         emit(lines.joined(separator: "\n") + "\n", dock: dock)
     }

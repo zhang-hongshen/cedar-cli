@@ -1,8 +1,8 @@
 import AppKit
 import Darwin
 import Foundation
-import ModelCraftKit
-import class ModelCraftKit.Thread
+import CedarKit
+import class CedarKit.Thread
 import SwiftData
 import UniformTypeIdentifiers
 
@@ -180,7 +180,7 @@ enum CLIError: LocalizedError {
 @MainActor
 enum CLIRuntime {
     static let dataDirectory = FileManager.default.homeDirectoryForCurrentUser
-        .appending(path: ".modelcraft", directoryHint: .isDirectory)
+        .appending(path: ".cedar", directoryHint: .isDirectory)
 
     private static let defaultModelKey = "cliDefaultModelID"
     private static let statusLineItemsKey = "cliStatusLineItems"
@@ -189,7 +189,13 @@ enum CLIRuntime {
 
     static func bootstrap(storeURL: URL? = nil) throws {
         guard !bootstrapped else { return }
-        bootstrapped = true
+
+        try URL.moveLegacyAppSupportDirectory()
+        if storeURL == nil {
+            let previous = FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: ".modelcraft", directoryHint: .isDirectory)
+            try ModelContainer.importLegacyStorage(from: previous, to: dataDirectory)
+        }
 
         ModelContainer.configureShared(
             storageDirectory: dataDirectory,
@@ -197,50 +203,50 @@ enum CLIRuntime {
             isStoredInMemoryOnly: false
         )
 
-        URL.moveLegacyAppSupportDirectory()
         Thread.linkLegacyMessages()
         try? Ticket.recoverInterrupted()
         SkillManager.shared.loadSkills()
         CLIMCPConfig.reload()
+        bootstrapped = true
     }
 
     static var defaultModelID: String? {
-        get { UserDefaults.modelCraft.string(forKey: defaultModelKey) }
+        get { UserDefaults.cedar.string(forKey: defaultModelKey) }
         set {
             if let newValue, !newValue.isEmpty {
-                UserDefaults.modelCraft.set(newValue, forKey: defaultModelKey)
+                UserDefaults.cedar.set(newValue, forKey: defaultModelKey)
             } else {
-                UserDefaults.modelCraft.removeObject(forKey: defaultModelKey)
+                UserDefaults.cedar.removeObject(forKey: defaultModelKey)
             }
         }
     }
 
     static var statusLineItems: [StatusLineItem] {
         get {
-            guard let raw = UserDefaults.modelCraft.stringArray(forKey: statusLineItemsKey) else {
+            guard let raw = UserDefaults.cedar.stringArray(forKey: statusLineItemsKey) else {
                 return StatusLineItem.defaultItems
             }
             return raw.compactMap(StatusLineItem.init(persistedOrToken:))
         }
         set {
-            UserDefaults.modelCraft.set(newValue.map(\.rawValue), forKey: statusLineItemsKey)
+            UserDefaults.cedar.set(newValue.map(\.rawValue), forKey: statusLineItemsKey)
         }
     }
 
     static func resetStatusLineItems() {
-        UserDefaults.modelCraft.removeObject(forKey: statusLineItemsKey)
+        UserDefaults.cedar.removeObject(forKey: statusLineItemsKey)
     }
 
     static var voiceInputMode: VoiceInputMode {
         get {
-            guard let raw = UserDefaults.modelCraft.string(forKey: voiceInputModeKey),
+            guard let raw = UserDefaults.cedar.string(forKey: voiceInputModeKey),
                   let mode = VoiceInputMode(rawValue: raw) else {
                 return .hold
             }
             return mode
         }
         set {
-            UserDefaults.modelCraft.set(newValue.rawValue, forKey: voiceInputModeKey)
+            UserDefaults.cedar.set(newValue.rawValue, forKey: voiceInputModeKey)
         }
     }
 
@@ -493,7 +499,7 @@ enum CLIRuntime {
 
         guard let pngData, !pngData.isEmpty else { return nil }
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("modelcraft-cli-paste", isDirectory: true)
+            .appendingPathComponent("cedar-cli-paste", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let fileURL = directory.appendingPathComponent("paste-\(UUID().uuidString.prefix(8)).png")
         do {

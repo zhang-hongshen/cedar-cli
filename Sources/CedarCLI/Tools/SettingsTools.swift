@@ -1,6 +1,6 @@
 import Foundation
 import MLXLMCommon
-import ModelCraftKit
+import CedarKit
 
 @MainActor
 enum SettingsTools {
@@ -23,7 +23,7 @@ enum SettingsTools {
                 }
             },
             isReadOnly: true,
-            activity: .checkModelCraft,
+            activity: .checkCedar,
             icon: "gearshape",
             running: "Reading settings",
             completed: "Read settings",
@@ -117,7 +117,7 @@ enum SettingsTools {
                 }
             },
             isReadOnly: false,
-            activity: .changeModelCraft,
+            activity: .changeCedar,
             icon: "gearshape",
             running: "Changing settings",
             completed: "Changed settings",

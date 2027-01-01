@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import ModelCraftKit
+import CedarKit
 
 struct PickerOption {
     let id: String
@@ -70,7 +70,7 @@ struct ComposerPopup {
 }
 
 enum InteractivePrompt {
-    fileprivate static let inputQueue = DispatchQueue(label: "com.zhanghongshen.modelcraft-cli.tty-input")
+    fileprivate static let inputQueue = DispatchQueue(label: "com.zhanghongshen.cedar-cli.tty-input")
 
     @MainActor
     private static var cachedTerminalTheme: ComposerBoxTheme?
